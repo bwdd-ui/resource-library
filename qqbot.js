@@ -24,7 +24,7 @@ const DATA_DIR = process.env.SYNC_DIR || path.join(__dirname, 'server-data');
 const CFG_FILE = path.join(DATA_DIR, 'qqbot.json');
 const API = 'https://api.sgroup.qq.com';
 const INTENT_GROUP_C2C = 1 << 25;   // GROUP_AT_MESSAGE_CREATE / C2C_MESSAGE_CREATE 等
-const MAX_LOG = 100;
+const MAX_LOG = 500;
 const MAX_DONE = 500;
 
 let cfg = null;
@@ -405,6 +405,12 @@ async function onMessage(type, d) {
   const chatId = isGroup ? String(d.group_openid || '') : String(d.user_openid || (d.author && d.author.user_openid) || '');
   const text = String(d.content || '').replace(/<@!?\d+>/g, '').trim();
 
+  /* 空文本探针：卡片/富媒体消息在官方 API 下 content 通常为空——记录特征字段辅助判断能否解析出链接 */
+  if (!text && (d.attachments || d.content === '')) {
+    log('info', '收到空文本消息（疑似卡片/富媒体）type=' + type + ' attach=' + (d.attachments ? d.attachments.length : 0) + ' keys=' + Object.keys(d).join(','),
+      String(JSON.stringify(d.attachments || '')).slice(0, 100));
+  }
+
   if (msgId) {
     if (recent.has(msgId)) return;
     recent.set(msgId, Date.now());
@@ -450,6 +456,9 @@ async function onMessage(type, d) {
   const videoOnly = isGroup && cfg.videoOnlyGroups.indexOf(chatId) >= 0;
   const maxShareSize = cfg.maxShareSize;
   const pending = links.filter(function (l) { return forceIso || !cfg.done[l.share_code]; });
+  /* 立即占位 done：防同秒多条消息携带同一分享时重复入队重复处理（失败时回滚释放） */
+  pending.forEach(function (l) { cfg.done[l.share_code] = Date.now(); });
+  if (pending.length) { pruneDone(); save(); }
   const skipped = links.length - pending.length;
   if (!pending.length) {
     await reply(chatId, isGroup, msgId, '⏭️ 这条消息里的 ' + links.length + ' 个分享之前都已转存过。');
@@ -522,6 +531,8 @@ async function onMessage(type, d) {
         }
         okList.push(line);
       } else {
+        delete cfg.done[lk.share_code];   /* 失败回滚占位：允许用户重发重试 */
+        save();
         log('error', '转存失败：' + failMsg, lk.share_code);
         failList.push('❌ ' + lk.share_code + ' ' + friendlyErr(failMsg).slice(0, 80));
       }
