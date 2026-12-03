@@ -1,0 +1,1074 @@
+/* 115 网盘离线转存 + 最新资源自动监控
+ *
+ * 数据流：服务端定时轮询站点「最新资源」列表（getTList）
+ *   → 发现新片（首次运行只记基线不转存）
+ *   → 取详情种子 → recordMagnetView 拿磁力（用站内账号 token）
+ *   → 调 115 官方离线接口 add_task_url 提交到指定文件夹
+ *
+ * Cookie 与目标文件夹存放在 server-data/115.json（含明文 Cookie，注意保管）。
+ * 所有 /api/115/* 接口要求 X-Res-Token，token 只在配置成功时返回给页面一次，
+ * 存在浏览器 localStorage —— 别人只有链接没有 token 也调不动。
+ */
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const https = require('https');
+const http = require('http');
+const crypto = require('crypto');
+
+const UA_PC = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const UA_MOB = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Mobile Safari/537.36';
+const B115 = process.env.B115 || 'https://115.com';      // 测试时可指向 mock
+const SITE = process.env.SITE_BASE || 'https://www.0bt0.com';
+const APP_ID = '83768d9ad4';
+const IDENTITY = '23734adac0301bccdcb107c4aa21f96c';
+const DATA_DIR = process.env.SYNC_DIR || path.join(__dirname, 'server-data');
+const CFG_FILE = path.join(DATA_DIR, '115.json');
+const MAX_LOG = 200;
+const MAX_HASHES = 5000;
+const MAX_SEEN = 800;
+const MAX_WATCH = 400;   // 离线降级观察表上限
+
+let cfg = null;
+let timer = null;
+let running = false;
+
+/* ---------------- 存取 ---------------- */
+
+function load() {
+  try { cfg = JSON.parse(fs.readFileSync(CFG_FILE, 'utf8')); } catch (e) { cfg = null; }
+  if (!cfg) cfg = {};
+  cfg.cookie = cfg.cookie || '';
+  cfg.pid = String(cfg.pid || '0');                // 目录 ID 是 19 位大数，必须保持字符串（Number 会精度丢失）
+  cfg.folder = cfg.folder || '';
+  cfg.token = cfg.token || '';
+  cfg.user = cfg.user || null;
+  cfg.siteToken = cfg.siteToken || '';
+  cfg.siteUid = cfg.siteUid || '';
+  cfg.seen = cfg.seen || {};
+  cfg.hashes = cfg.hashes || {};
+  cfg.log = cfg.log || [];
+  cfg.retry = cfg.retry || [];
+  cfg.watch = cfg.watch || {};    // 离线降级观察表：key = code|集号
+  cfg.monitor = Object.assign({ on: false, branches: [1], everyMin: 10, maxPerRun: 5, seeds: 'first', seeded: false, watchOn: true, watchMin: 60 }, cfg.monitor || {});
+}
+
+function save() {
+  /* 原子写：写一半被 kill 不会留下截断的 JSON（截断会导致 load 失败、配置静默清空） */
+  try {
+    const tmp = CFG_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(cfg));
+    fs.renameSync(tmp, CFG_FILE);
+  } catch (e) { /* 忽略 */ }
+}
+
+let saveTimer = null;
+function saveSoon() {
+  /* 日志用延迟合并写：高频 log 不必每次全量落盘（500ms 内合并） */
+  if (saveTimer) return;
+  saveTimer = setTimeout(function () { saveTimer = null; save(); }, 500);
+}
+
+function log(type, msg, title) {
+  cfg.log.unshift({ at: Date.now(), type: type, msg: String(msg).slice(0, 300), title: title ? String(title).slice(0, 80) : '' });
+  if (cfg.log.length > MAX_LOG) cfg.log.length = MAX_LOG;
+  saveSoon();
+}
+
+/* 事件回调（server.js 注入 → QQ 机器人主动汇报到群） */
+let notifyFn = null;
+function setNotify(fn) { notifyFn = fn; }
+function notify(type, data) {
+  try { if (notifyFn) notifyFn(type, data || {}); } catch (e) { /* 通知不影响主流程 */ }
+}
+
+function token() { return cfg.token; }
+
+function siteTokenExp() {
+  try {
+    const p = JSON.parse(Buffer.from(cfg.siteToken.split('.')[1] || '', 'base64').toString('utf8'));
+    return Number(p.exp) || 0;
+  } catch (e) { return 0; }
+}
+
+/* ---------------- HTTP 基础 ---------------- */
+
+function raw(url, opts) {
+  opts = opts || {};
+  return new Promise(function (resolve, reject) {
+    let u;
+    try { u = new URL(url); } catch (e) { reject(new Error('bad url')); return; }
+    const mod = u.protocol === 'https:' ? https : http;
+    const headers = Object.assign({ 'Accept': 'application/json, text/plain, */*' }, opts.headers || {});
+    const r = mod.request(u, { method: opts.method || 'GET', headers: headers, timeout: 20000 }, function (res) {
+      const chunks = [];
+      res.on('data', function (c) { chunks.push(c); });
+      res.on('end', function () { resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }); });
+    });
+    r.on('timeout', function () { r.destroy(new Error('请求超时')); });
+    r.on('error', reject);
+    if (opts.body) r.write(opts.body);
+    r.end();
+  });
+}
+
+function parseJson(text) {
+  /* 115 的 cid/fid 是 19 位长整数，超出 JS Number 安全范围：
+   * 先把 16 位以上的整数字面量套上引号按字符串解析，避免精度丢失（cid 尾部被改写导致落错目录） */
+  return JSON.parse(String(text).replace(/^\uFEFF/, '').trim()
+    .replace(/([:\[,\s-])(\d{16,})(?=[,\]\}])/g, '$1"$2"'));
+}
+
+/* 115 离线接口（网页版 lixian） */
+async function api115(pathname, query, form) {
+  if (!cfg.cookie) throw new Error('还没有配置 115 Cookie');
+  const q = new URLSearchParams(query || {});
+  q.set('_', String(Date.now()));
+  const url = B115 + pathname + '?' + q.toString();
+  const headers = { 'Referer': B115 + '/web/lixian/', 'Cookie': cfg.cookie, 'User-Agent': UA_PC };
+  let res;
+  if (form) {
+    headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    res = await raw(url, { method: 'POST', headers: headers, body: new URLSearchParams(form).toString() });
+  } else {
+    res = await raw(url, { headers: headers });
+  }
+  if (res.status !== 200) throw new Error('115 接口 HTTP ' + res.status);
+  let j;
+  try { j = parseJson(res.text); } catch (e) {
+    throw new Error('115 返回异常（Cookie 很可能已失效，请重新配置）');
+  }
+  return j;
+}
+
+/* 站点接口（与网页版 app 同一套 app_id/identity，token 可被页面自动续期） */
+async function siteApi(pathname) {
+  const sep = pathname.indexOf('?') >= 0 ? '&' : '?';
+  let url = SITE + pathname + sep + 'app_id=' + APP_ID + '&identity=' + IDENTITY;
+  if (cfg.siteToken) url += '&access_token=' + encodeURIComponent(cfg.siteToken);
+  const res = await raw(url, { headers: { 'Referer': SITE + '/', 'User-Agent': UA_MOB } });
+  if (res.status !== 200) throw new Error('站点接口 HTTP ' + res.status);
+  const j = parseJson(res.text);
+  if (j && j.message && /token|登录/i.test(String(j.message))) {
+    throw new Error('站点登录已失效，打开一次网页版即可自动续期');
+  }
+  return j;
+}
+
+/* 站点 POST（观看验证用） */
+async function siteApiPost(pathname, body) {
+  const sep = pathname.indexOf('?') >= 0 ? '&' : '?';
+  let url = SITE + pathname + sep + 'app_id=' + APP_ID + '&identity=' + IDENTITY;
+  if (cfg.siteToken) url += '&access_token=' + encodeURIComponent(cfg.siteToken);
+  const res = await raw(url, {
+    method: 'POST',
+    headers: { 'Referer': SITE + '/', 'User-Agent': UA_MOB, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {})
+  });
+  if (res.status !== 200) throw new Error('站点接口 HTTP ' + res.status);
+  return parseJson(res.text);
+}
+
+/* ---------------- 站点自动登录（token 续期） ----------------
+ * 三层保障：1) 服务端 OCR 自动登录（尽力）
+ *           2) 用户打开页面时填一次算式验证码（页面 ensureLogin 引导）
+ *           3) AI 兜底：ai-captcha 拉图 → AI 看图算答案 → ai-login 提交
+ * 内置账号与页面 js/config.js 相同（XOR 混淆还原）。 */
+/* 账号密码不内置在代码里：由 tools/set-account.js 写入 js/config.js，
+ * 服务端每次登录现读该文件（填完账号立即生效，无需重启）。 */
+function accPair() {
+  try {
+    const t = fs.readFileSync(path.join(__dirname, 'js', 'config.js'), 'utf8');
+    const acc = (/'?account'?\s*:\s*'([^']*)'/.exec(t) || ['', ''])[1];
+    const sec = (/'?secret'?\s*:\s*'([^']*)'/.exec(t) || ['', ''])[1];
+    const key = (/'?secretKey'?\s*:\s*(0x[0-9a-fA-F]+|\d+)/.exec(t) || ['', '90'])[1];
+    const k = Number(key) || 0x5a;
+    if (!acc || !sec) return null;
+    const raw = Buffer.from(sec, 'base64').toString('binary');
+    let pass = '';
+    for (let i = 0; i < raw.length; i++) pass += String.fromCharCode(raw.charCodeAt(i) ^ k);
+    return { acc: acc, pass: pass };
+  } catch (e) { return null; }
+}
+
+/* 从站点拉一张登录算式验证码 → { key, imgBuffer, mime } */
+async function fetchLoginCaptcha() {
+  const r = await raw(SITE + '/prod/api/v1/getCaptcha?app_id=' + APP_ID + '&identity=' + IDENTITY + '&_=' + Date.now(),
+    { headers: { Referer: SITE + '/', 'User-Agent': UA_MOB } });
+  const j = parseJson(r.text);
+  if (!j || !j.data || !j.data.img) throw new Error('验证码获取失败');
+  const m = /^data:image\/(\w+);base64,(.+)$/.exec(j.data.img);
+  if (!m) throw new Error('验证码图片格式异常');
+  return { key: String(j.data.key || ''), img: Buffer.from(m[2], 'base64'), mime: m[1] };
+}
+
+/* 提交登录：code 为算式答案 → 成功返回 access_token 并写入 cfg */
+async function loginSite(key, code) {
+  const pair = accPair();
+  if (!pair) return { ok: false, error: '未配置站点账号（用 tools/set-account.js 配置后重试）' };
+  const q = '/prod/api/v1/login?app_id=' + APP_ID + '&identity=' + IDENTITY +
+    '&code=' + encodeURIComponent(String(code)) +
+    '&key=' + encodeURIComponent(String(key)) +
+    '&username=' + encodeURIComponent(pair.acc) +
+    '&password=' + encodeURIComponent(pair.pass) +
+    '&_=' + Date.now();
+  const r = await raw(SITE + q, { headers: { Referer: SITE + '/', 'User-Agent': UA_MOB } });
+  let j;
+  try { j = parseJson(r.text); } catch (e) { throw new Error('登录返回异常'); }
+  if (j && j.success && j.data && j.data.access_token) {
+    setSiteToken(j.data.access_token);
+    log('info', '站点登录态已续期（新 token ' + new Date(siteTokenExp() * 1000).toLocaleString('zh', { hour12: false }) + ' 到期）');
+    return { ok: true, exp: siteTokenExp() };
+  }
+  const msg = (j && (j.message || j.msg)) || '登录失败';
+  return { ok: false, error: String(msg).slice(0, 100) };
+}
+
+/* OCR 自动登录：拉码 → libeq 识别算式 → 登录；最多 4 次 */
+async function autoLogin() {
+  const LIBEQ = require('./libeq.js');
+  for (let i = 0; i < 4; i++) {
+    try {
+      const cap = await fetchLoginCaptcha();
+      const rec = LIBEQ.recognizeEquation(cap.img);
+      if (!rec.answer) continue;
+      const r = await loginSite(cap.key, rec.answer);
+      if (r.ok) return true;
+    } catch (e) { /* 重试 */ }
+  }
+  return false;
+}
+
+/* 站点登录态保活：>24h 有效则跳过；临期尝试 OCR 自动登录 */
+async function ensureSiteToken() {
+  const exp = siteTokenExp();
+  if (exp > Date.now() / 1000 + 86400) return 'ok';
+  try {
+    if (await autoLogin()) return 'renewed';
+    log('err', '登录态临期且自动登录未成功——打开一次网页版或等待 AI 兜底续期');
+    return 'failed';
+  } catch (e) {
+    log('err', '自动登录异常: ' + e.message);
+    return 'failed';
+  }
+}
+
+/* ---------------- 服务端过观看验证 ----------------
+ * 站点按浏览量风控：详情/磁力接口会回 need_view_verify。
+ * 用本地 OCR 模板（97% 准确率）自动过码，最多试 4 次。 */
+async function passGate() {
+  const gate = require('./libgate');
+  let lastErr = '';
+  for (let i = 0; i < 4; i++) {
+    try {
+      const j = await siteApi('/prod/api/v1/getViewGateCaptcha');
+      const cd = j && j.data;
+      if (!cd || !cd.key || !cd.img) throw new Error('验证码获取失败');
+      const b64 = String(cd.img).split(',', 2)[1] || '';
+      const r = gate.recognize(Buffer.from(b64, 'base64'));
+      if (!r || !r.code || r.code.indexOf('?') >= 0) throw new Error('识别不出字符');
+      const v = await siteApiPost('/prod/api/v1/verifyMovieView', { code: r.code, key: cd.key });
+      if (!v || v.code !== 200) throw new Error((v && v.message) || '验证未通过');
+      if (v.data && v.data.access_token) { cfg.siteToken = v.data.access_token; save(); }
+      log('info', '已通过观看验证（第 ' + (i + 1) + ' 次识别）');
+      return true;
+    } catch (e) {
+      lastErr = e.message;
+    }
+  }
+  throw new Error('观看验证未通过：' + lastErr);
+}
+
+/* 详情/磁力请求：遇到 need_view_verify 就先过码再重试一次 */
+async function siteApiGated(pathname) {
+  let j = await siteApi(pathname);
+  if (j && j.code === 200 && j.data && j.data.need_view_verify) {
+    await passGate();
+    j = await siteApi(pathname);
+  }
+  return j;
+}
+
+/* ---------------- 115 具体操作 ---------------- */
+
+function taskLists() {
+  return api115('/web/lixian/', { ct: 'lixian', ac: 'task_lists' });
+}
+
+/* 校验 Cookie 是否有效 */
+async function checkCookie() {
+  const j = await taskLists();
+  if (!j || j.state !== true) throw new Error((j && j.error) || 'Cookie 无效或已过期');
+  return true;
+}
+
+/* 离线保存目录列表（pid=0 是根目录）
+ * 老的 lixian ac=dir 已下线，改走 webapi.115.com/files；
+ * 注意 webapi 的目录参数也是 cid（pid 会被忽略、永远返回根目录）；
+ * 文件夹项的特征：fc===0 且带 cid（自身 id），文件项是 fid。 */
+async function dirList(pid) {
+  const q = new URLSearchParams({ aid: '1', cid: String(pid || 0), offset: '0', limit: '1000', show_dir: '1', format: 'json', _: String(Date.now()) });
+  const url = 'https://webapi.115.com/files?' + q.toString();
+  const res = await raw(url, { headers: { 'Cookie': cfg.cookie, 'User-Agent': UA_PC, 'Referer': 'https://115.com/' } });
+  if (res.status !== 200) throw new Error('115 目录接口 HTTP ' + res.status);
+  let j;
+  try { j = parseJson(res.text); } catch (e) { throw new Error('115 目录返回异常（Cookie 可能已失效）'); }
+  if (!j || j.state !== true) throw new Error((j && j.error) || '获取目录失败');
+  const rows = j.data || [];
+  return rows.filter(function (x) { return x && x.fc === 0 && x.cid && x.n; })
+    .map(function (x) { return { id: String(x.cid), name: String(x.n), pid: String(x.pid != null ? x.pid : (pid || 0)) }; });
+}
+
+/* 添加离线任务：
+ * 实测目标目录参数是 wp_path_id（pid/cid 均被忽略、任务会落到默认「云下载」），
+ * 且必须先从 ct=offline&ac=space 取 sign，配 time（毫秒）一起提交 */
+async function addTask(magnet, pid) {
+  const target = String(pid || '0');
+  const ts = Date.now();
+  const rs = await raw(B115 + '/?ct=offline&ac=space&_=' + ts, { headers: { Referer: B115 + '/', Cookie: cfg.cookie, 'User-Agent': UA_PC } });
+  let sign = '';
+  try { sign = parseJson(rs.text).sign || ''; } catch (e) { /* sign 拿不到也让提交自己报错 */ }
+  return api115('/web/lixian/', { ct: 'lixian', ac: 'add_task_url' }, {
+    url: magnet,
+    savepath: '',
+    wp_path_id: target,
+    sign: sign,
+    time: String(ts)
+  }).then(function (j) {
+    if (!j || j.state !== true) throw new Error((j && (j.error || j.error_msg || (j.errtype ? j.errtype + ' ' + j.errcode : ''))) || '添加离线任务失败');
+    return j;
+  });
+}
+
+/* ---------------- 115 分享链接转存 ----------------
+ * 群/QQ 机器人场景：识别 115 分享链接（115.com / 115cdn.com / anxia.com 等域名）
+ * → share/snap 递归列出全部文件 → share/receive 批量转存到指定目录（待归档）
+ * 实测：转存参数是 file_id（逗号分隔），老的 fid[] 形式与 /share/receive/ 尾斜杠路径均已下线 */
+
+const SHARE_RE = /https?:\/\/(?:[a-z0-9-]+\.)*(?:115\.com|115cdn\.com|anxia\.com)\/s\/([A-Za-z0-9]{6,})(?:[^\s#]*)?(?:[?&]password=([A-Za-z0-9]+)|#([A-Za-z0-9]+))?/gi;
+
+function parseShareLinks(text) {
+  const out = [], seen = {};
+  const pwdInText = /(?:password|密码|提取码|访问码|码)[:=：\s]*([A-Za-z0-9]{4,8})/i.exec(String(text || ''));
+  let m;
+  SHARE_RE.lastIndex = 0;
+  while ((m = SHARE_RE.exec(String(text || '')))) {
+    const code = m[1];
+    /* 优先取 URL 自带 ?password=（多链接消息里每条密码不同，不能用全文第一个） */
+    const urlPw = (/[?&]password=([A-Za-z0-9]+)/i.exec(m[0]) || [])[1] || '';
+    if (seen[code]) continue;
+    seen[code] = 1;
+    out.push({ share_code: code, receive_code: urlPw || m[2] || m[3] || (pwdInText ? pwdInText[1] : '') });
+  }
+  return out;
+}
+
+function shareHeaders() {
+  return { Cookie: cfg.cookie, 'User-Agent': UA_PC, Referer: 'https://115.com/' };
+}
+
+/* 列分享某层内容：文件夹项 fc===0（自身 ID 在 cid），文件项 fc===1（ID 在 fid） */
+async function shareSnap(sc, rc, cid) {
+  const q = new URLSearchParams({ share_code: sc, receive_code: rc || '', cid: String(cid || 0), offset: '0', limit: '1152', format: 'json', _: String(Date.now()) });
+  const res = await raw('https://webapi.115.com/share/snap?' + q.toString(), { headers: shareHeaders() });
+  if (res.status !== 200) throw new Error('分享接口 HTTP ' + res.status);
+  let j;
+  try { j = parseJson(res.text); } catch (e) { throw new Error('分享返回异常'); }
+  if (!j || j.state !== true) throw new Error((j && j.error) || '分享获取失败');
+  const data = j.data || {};
+  const list = data.list || [];
+  return {
+    title: (data.shareinfo && data.shareinfo.share_title) || '',
+    count: Number(data.count) || 0,
+    dirs: list.filter(function (x) { return x && x.fc === 0 && x.cid; }).map(function (x) { return { name: String(x.n), id: String(x.cid) }; }),
+    files: list.filter(function (x) { return x && x.fc === 1 && x.fid; }).map(function (x) { return { name: String(x.n), id: String(x.fid), size: Number(x.s) || 0 }; })
+  };
+}
+
+/* 递归列出分享里的全部文件（目录 ≤200、文件 ≤800 防失控） */
+function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+async function shareWalk(sc, rc) {
+  const out = [];
+  let title = '', visited = 0;
+  const queue = [{ cid: 0, path: '' }];
+  while (queue.length) {
+    const cur = queue.shift();
+    visited++;
+    if (visited > 200) throw new Error('分享目录太多，超出处理上限，请手动转存');
+    if (visited > 1) await sleep(400);   /* 节流：目录间隔 400ms，降低 115 风控触发概率 */
+    const r = await shareSnap(sc, rc, cur.cid);
+    if (!title && r.title) title = r.title;
+    r.files.forEach(function (f) { out.push({ name: cur.path ? cur.path + '/' + f.name : f.name, id: f.id, size: f.size }); });
+    if (out.length > 800) throw new Error('分享文件太多（超过 800 个），请手动转存');
+    r.dirs.forEach(function (d) { queue.push({ cid: d.id, path: cur.path ? cur.path + '/' + d.name : d.name }); });
+  }
+  return { title: title, files: out };
+}
+
+function fmtSize(n) {
+  n = Number(n) || 0;
+  if (n >= 1024 * 1024 * 1024) return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+  if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+  return Math.round(n / 1024) + ' KB';
+}
+
+/* 文件级 ISO 原盘判定（按实际文件名，与分享标题无关）：.iso 扩展名，或 BDMV 目录结构 */
+function isIsoFile(f) {
+  const p = String(f && f.name || '');
+  return /\.iso$/i.test(p) || /(^|\/)BDMV\//i.test(p) || /(^|\/)(INDEX|MOVIEOBJ)\.BDM$/i.test(p);
+}
+
+/* 视频文件判定（防投毒白名单）：常见视频容器扩展名；BDMV 原盘结构也算视频类 */
+const VIDEO_EXT = /\.(mp4|mkv|avi|mov|wmv|flv|ts|m2ts|mts|mpeg|mpg|mpe|webm|rmvb|rm|vob|m4v|3gp|3g2|ogv|asf|f4v|divx|tp|trp)$/i;
+function isVideoFile(f) {
+  const p = String(f && f.name || '');
+  if (VIDEO_EXT.test(p)) return true;
+  if (/(^|\/)BDMV\//i.test(p) || /(^|\/)(INDEX|MOVIEOBJ)\.BDM$/i.test(p)) return true;
+  return false;
+}
+
+/* TS 视频流判定（用户规则：不保存 .ts）：只匹配 .ts 结尾；.m2ts/.mts 等 BDMV 衍生流不受影响 */
+function isTsFile(f) {
+  const p = String(f && f.name || '');
+  return /\.ts$/i.test(p);
+}
+
+/* 转存分享到目录 pid（默认当前绑定的目标目录），返回 {title, files, size, saved, skipped, skippedSize, skippedNames}
+ * url 可传链接文本，或直接传 {share_code, receive_code, skipIso, skipTs, videoOnly, maxShareSize} 对象（多链接逐条调用用）
+ * skipIso=false 显式关闭原盘过滤（「要ISO」豁免）；skipTs=false 关闭 TS 过滤；缺省剔除 ISO/BDMV 与 .ts 后转存剩余 */
+async function saveShare(url, pid) {
+  if (!cfg.cookie) throw new Error('还没有配置 115 Cookie');
+  let lk, skip = true;
+  if (url && typeof url === 'object' && url.share_code) {
+    lk = { share_code: String(url.share_code), receive_code: String(url.receive_code || '') };
+    if (url.skipIso === false) skip = false;
+  } else {
+    const links = parseShareLinks(url);
+    if (!links.length) throw new Error('没有识别到 115 分享链接');
+    lk = links[0];
+  }
+  const target = String(pid || cfg.pid || 0);
+  const walk = await shareWalk(lk.share_code, lk.receive_code);
+  if (!walk.files.length) throw new Error('分享里没有文件');
+  /* 超大包防护：分享总大小超过 maxShareSize（字节，0=不限）整个跳过，防 PB 级大包塞爆网盘 */
+  const totalSize = walk.files.reduce(function (a, f) { return a + (f.size || 0); }, 0);
+  const sizeLimit = Number(url && typeof url === 'object' && url.maxShareSize) || 0;
+  if (sizeLimit > 0 && totalSize > sizeLimit) {
+    return { title: walk.title, files: 0, size: 0, saved: 0, skipped: 0,
+             skippedNames: [], tsSkipped: 0, tsSkippedSize: 0, tsSkippedNames: [],
+             videoOnly: 0, videoOnlySize: 0, videoOnlyNames: [],
+             oversize: totalSize, limitUsed: sizeLimit };
+  }
+  /* 过滤链：1) skipIso 剔 ISO/BDMV 原盘；2) skipTs 剔 .ts 视频流；3) videoOnly 剔非视频文件（防投毒）。
+   * 全部被剔时返回 saved:0，由上层按剔除类型提示跳过 */
+  const skipFiles = skip ? walk.files.filter(isIsoFile) : [];
+  if (skipFiles.length) {
+    walk.files = walk.files.filter(function (f) { return !isIsoFile(f); });   /* 有剔必移（含全 ISO 情况） */
+  }
+  const skipTs = !(url && typeof url === 'object' && url.skipTs === false);
+  let tsFiles = [];
+  if (skipTs) {
+    tsFiles = walk.files.filter(isTsFile);
+    if (tsFiles.length) walk.files = walk.files.filter(function (f) { return !isTsFile(f); });
+  }
+  let voFiles = [];
+  if (url && typeof url === 'object' && url.videoOnly === true) {
+    voFiles = walk.files.filter(function (f) { return !isVideoFile(f); });
+    if (voFiles.length) walk.files = walk.files.filter(isVideoFile);
+  }
+  const skippedSize = skipFiles.reduce(function (a, f) { return a + (f.size || 0); }, 0);
+  const tsSize = tsFiles.reduce(function (a, f) { return a + (f.size || 0); }, 0);
+  const voSize = voFiles.reduce(function (a, f) { return a + (f.size || 0); }, 0);
+  const ret = {
+    title: walk.title,
+    files: walk.files.length,
+    size: walk.files.reduce(function (a, f) { return a + (f.size || 0); }, 0),
+    saved: 0,
+    skipped: skipFiles.length,
+    skippedSize: skippedSize,
+    skippedNames: skipFiles.slice(0, 3).map(function (f) { return String(f.name).split('/').pop(); }),
+    tsSkipped: tsFiles.length,
+    tsSkippedSize: tsSize,
+    tsSkippedNames: tsFiles.slice(0, 3).map(function (f) { return String(f.name).split('/').pop(); }),
+    videoOnly: voFiles.length,
+    videoOnlySize: voSize,
+    videoOnlyNames: voFiles.slice(0, 3).map(function (f) { return String(f.name).split('/').pop(); })
+  };
+  if (!walk.files.length) return ret;   /* 全部为原盘/非视频：不转存 */
+  let saved = 0;
+  for (let i = 0; i < walk.files.length; i += 180) {
+    if (i > 0) await sleep(2000);   /* 节流：转存批次间隔 2s */
+    const ids = walk.files.slice(i, i + 180).map(function (f) { return f.id; }).join(',');
+    const form = new URLSearchParams({ share_code: lk.share_code, receive_code: lk.receive_code || '', file_id: ids, cid: target });
+    const res = await raw('https://webapi.115.com/share/receive', { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/x-www-form-urlencoded' }, shareHeaders()), body: form.toString() });
+    let j;
+    try { j = parseJson(res.text); } catch (e) { throw new Error('转存返回异常（HTTP ' + res.status + '）'); }
+    if (!j || j.state !== true) throw new Error((j && (j.error || j.error_msg)) || '转存失败（HTTP ' + res.status + '）');
+    saved += Number(j.data && j.data.recv_file_count) || 0;
+  }
+  ret.saved = saved;
+  return ret;
+}
+
+/* ---------------- 监控主流程 ---------------- */
+
+function hashOf(magnet) {
+  const m = /btih:([a-z0-9]+)/i.exec(String(magnet || ''));
+  return m ? m[1].toLowerCase() : '';
+}
+
+function withDn(link, name) {
+  if (!link) return '';
+  if (/[?&]dn=/i.test(link) || !name) return link;
+  return link + (link.indexOf('?') >= 0 ? '&' : '?') + 'dn=' + encodeURIComponent(name);
+}
+
+function codeOf(r) {
+  const m = String(r.mv || r.aurl || '').match(/\/mv\/(\d+)/);
+  return String(r.idcode || r.doub_id || (m ? m[1] : '') || r.id || '');
+}
+
+/* 识别 ISO 原盘种子：名字里带 .iso / 独立 ISO 标记 / 「原盘」字样 */
+function isIsoSeed(s) {
+  const nm = String(s && (s.zname || s.name) || '');
+  return /\.iso($|[.\s_-])/i.test(nm) || /(^|[.\s_-])iso([.\s_-]|$)/i.test(nm) || nm.indexOf('原盘') >= 0;
+}
+
+/* 候选排序：剔 ISO 后按体积降序（只有 ISO 时保留 ISO），返回数组 */
+function rankSeeds(pool) {
+  let list = (pool || []).slice();
+  /* 用户规则：ISO 原盘与 MKV 等常规版本并存时优先 MKV（原盘体积大但不便播放）；
+   * 只有全部是 ISO 时才在 ISO 里挑 */
+  const nonIso = list.filter(function (s) { return !isIsoSeed(s); });
+  if (nonIso.length) list = nonIso;
+  return list.sort(function (a, b) {
+    return sizeOf(b) - sizeOf(a);
+  });
+}
+
+function sizeOf(s) {
+  const m = /([\d.]+)\s*(GB|MB|TB|KB)/i.exec(String(s && s.zsize || ''));
+  if (!m) return 0;
+  return parseFloat(m[1]) * (/(TB)/i.test(m[2]) ? 1024 * 1024 * 1024 : (/(GB)/i.test(m[2]) ? 1024 * 1024 : (/(KB)/i.test(m[2]) ? 1024 : 1)));
+}
+
+function pickBest(seeds) {
+  return rankSeeds(seeds)[0] || null;
+}
+
+function pruneSeen() {
+  const keys = Object.keys(cfg.seen);
+  if (keys.length <= MAX_SEEN) return;
+  keys.sort(function (a, b) { return cfg.seen[a] - cfg.seen[b]; });
+  keys.slice(0, keys.length - MAX_SEEN).forEach(function (k) { delete cfg.seen[k]; });
+}
+
+function pruneHashes() {
+  const keys = Object.keys(cfg.hashes);
+  if (keys.length <= MAX_HASHES) return;
+  keys.sort(function (a, b) { return cfg.hashes[a] - cfg.hashes[b]; });
+  keys.slice(0, keys.length - MAX_HASHES).forEach(function (k) { delete cfg.hashes[k]; });
+}
+
+/* 提取集号分组键：同一集的多个版本归为一组比较体积
+ * S01E01 / S1E1 → S1E1（归一化前导零）；第01集 → E1；
+ * 电影 / 合集（如 第01-02集）/ 无集号 → 全部归入同组 '_' */
+function epKey(s) {
+  const nm = String((s && (s.zname || s.name)) || '');
+  let m = /S(\d{1,2})\s*E(\d{1,3})/i.exec(nm);
+  if (m) return 'S' + parseInt(m[1], 10) + 'E' + parseInt(m[2], 10);
+  m = /第\s*(\d{1,3})\s*集/.exec(nm);
+  if (m) return 'E' + parseInt(m[1], 10);
+  return '_';
+}
+
+/* 处理一部新片：取详情 → 挑种子 → 拿磁力 → 提交 115 */
+async function processItem(code, title) {
+  const dj = await siteApiGated('/prod/api/v1/getVideoDetail?id=' + encodeURIComponent(code));
+  if (!dj || dj.code !== 200 || !dj.data) throw new Error((dj && dj.message) || '详情获取失败');
+  if (dj.data.need_view_verify) throw new Error('站点要求观看验证（过码未成），稍后重试');
+  const seeds = dj.data.all_seeds || [];
+  if (!seeds.length) { log('info', '没有可转存的种子', title); return 0; }
+  /* 组装提交清单：all 模式全部提交；first 模式按集分组各挑最优，
+   * 组内其余版本（剔 ISO、体积降序）作为离线失败/超时后的自动换源备选 */
+  const pairs = [];
+  if (cfg.monitor.seeds === 'all') {
+    seeds.forEach(function (s) { pairs.push({ seed: s, grp: null, ep: '_' }); });
+  } else {
+    /* 电视剧同一集可能有多个版本：按集分组，每组内各挑最优（组内先剔 ISO、再比体积），
+     * 不同集互不参与比较，各自转存 */
+    const groups = {};
+    seeds.forEach(function (s) {
+      const k = epKey(s);
+      (groups[k] = groups[k] || []).push(s);
+    });
+    Object.keys(groups).forEach(function (k) {
+      pairs.push({ seed: pickBest(groups[k]), grp: groups[k], ep: k });
+    });
+  }
+  let n = 0;
+  for (const p of pairs) {
+    const s = p.seed;
+    const mj = await siteApiGated('/prod/api/v1/recordMagnetView?id=' + encodeURIComponent(s.id) + '&grant=');
+    const link = mj && mj.data && (mj.data.zlink || mj.data.link);
+    if (!link) throw new Error((mj && mj.message) || '磁力获取失败');
+    if (!/^magnet:/i.test(link)) { log('info', '返回的不是磁力链接，跳过', title); continue; }
+    const full = withDn(link, s.zname || title);
+    const h = hashOf(full);
+    if (h && cfg.hashes[h]) continue;               // 同 hash 已转过存
+    try {
+      await addTask(full, cfg.pid);
+    } catch (e) {
+      // 115 对重复任务会拒绝：视为已转过存，记 hash 不再重试
+      if (/重复|已存在|exist/i.test(e.message)) {
+        if (h) { cfg.hashes[h] = Date.now(); pruneHashes(); }
+        log('info', '任务已在 115 中存在，跳过', title + ' · ' + (s.zname || ''));
+        continue;
+      }
+      throw e;
+    }
+    if (h) { cfg.hashes[h] = Date.now(); pruneHashes(); }
+    /* 登记降级观察：同集还有其他版本时，若离线失败或长时间不到 100% 自动换源 */
+    if (p.grp && p.grp.length > 1) watchAdd(code, title, p.ep, h, s.zname);
+    notify('magnet', { title: title, name: s.zname, folder: cfg.folder });
+    n++;
+    log('add', '已提交 115 离线（' + cfg.folder + (p.grp && p.grp.length > 1 ? '，同集另有 ' + (p.grp.length - 1) + ' 个备选可自动换源' : '') + '）', title + ' · ' + (s.zname || ''));
+  }
+  return n;
+}
+
+/* ---------------- 离线降级观察（watch） ----------------
+ * 提交离线后登记观察，定时查 115 离线任务列表：
+ * 任一版本完成 → 观察结束；
+ * 某版本失败（status=-1/下载失败）或超过观察时长仍未完成（进度过半宽限 3 倍）
+ * → 自动换同一电影/同一集的下一个未提交备选磁力（剔 ISO、体积降序）继续离线，
+ *   直到完成或同组候选耗尽（放弃并记日志）。 */
+
+/* 完成判定：只认状态字段（percentDone 对多文件任务会超过 1，不可靠） */
+function taskDone(t) {
+  return Number(t.status) === 2 || t.display_status === 'done' ||
+    /完成|success/i.test(String(t.status_text || ''));
+}
+
+function taskFailed(t) {
+  return Number(t.status) === -1 || t.display_status === 'failed' ||
+    /失败|错误|error|fail/i.test(String(t.status_text || ''));
+}
+
+function watchKey(code, ep) { return String(code) + '|' + String(ep); }
+
+function watchAdd(code, title, ep, hash, name) {
+  const k = watchKey(code, ep);
+  const w = cfg.watch[k] || { code: String(code), title: String(title), ep: String(ep), hashes: [], tries: 0 };
+  if (hash && w.hashes.indexOf(hash) < 0) w.hashes.push(hash);
+  if (name) w.pickedName = String(name);
+  w.submitAt = Date.now();
+  w.title = String(title);
+  cfg.watch[k] = w;
+  pruneWatch();
+}
+
+function pruneWatch() {
+  /* 清理超过 24h 的僵死观察 */
+  Object.keys(cfg.watch).forEach(function (k) {
+    if (Date.now() - (cfg.watch[k].submitAt || 0) > 24 * 3600000) delete cfg.watch[k];
+  });
+  const keys = Object.keys(cfg.watch);
+  if (keys.length <= MAX_WATCH) return;
+  keys.sort(function (a, b) { return (cfg.watch[a].submitAt || 0) - (cfg.watch[b].submitAt || 0); });
+  keys.slice(0, keys.length - MAX_WATCH).forEach(function (k) { delete cfg.watch[k]; });
+}
+
+/* 从站点重新拉该片详情，在同一集组里按 rankSeeds 顺序找下一个未提交的候选磁力 */
+async function nextCandidate(w) {
+  const dj = await siteApiGated('/prod/api/v1/getVideoDetail?id=' + encodeURIComponent(w.code));
+  if (!dj || dj.code !== 200 || !dj.data) throw new Error((dj && dj.message) || '详情获取失败');
+  if (dj.data.need_view_verify) throw new Error('站点要求观看验证');
+  /* ep 未登记时（旧任务手工纳入）从提交时的文件名反推集号 */
+  const ep = (w.ep != null && w.ep !== '') ? w.ep : epKey({ zname: w.pickedName || '' });
+  const grp = (dj.data.all_seeds || []).filter(function (s) { return epKey(s) === ep; });
+  const ranked = rankSeeds(grp);
+  for (const s of ranked) {
+    const mj = await siteApiGated('/prod/api/v1/recordMagnetView?id=' + encodeURIComponent(s.id) + '&grant=');
+    const link = mj && mj.data && (mj.data.zlink || mj.data.link);
+    if (!link || !/^magnet:/i.test(link)) continue;
+    const h = hashOf(link);
+    if (!h) continue;
+    if (cfg.hashes[h]) continue;                    // 之前已转过存（含 115 已存在）
+    if ((w.hashes || []).indexOf(h) >= 0) continue; // 本次观察已尝试过
+    return { seed: s, full: withDn(link, s.zname || w.title), hash: h };
+  }
+  return null;
+}
+
+async function watchTick(manual) {
+  if (!cfg.cookie) return { skipped: 'no115' };
+  if (cfg.monitor.watchOn === false) return { skipped: 'watch_off' };
+  if (running) return { skipped: 'busy' };
+  running = true;
+  const out = { watched: 0, done: 0, degraded: 0, givenup: 0, errs: [] };
+  try {
+    const keys = Object.keys(cfg.watch);
+    out.watched = keys.length;
+    if (!keys.length) return out;
+    /* 一次拿全部离线任务状态 */
+    const byHash = {};
+    try {
+      const j = await taskLists();
+      ((j && j.tasks) || []).forEach(function (t) { if (t && t.info_hash) byHash[String(t.info_hash).toLowerCase()] = t; });
+    } catch (e) { out.errs.push('离线列表：' + e.message); return out; }
+
+    const watchMin = Math.max(15, Number(cfg.monitor.watchMin) || 60);
+    for (const k of keys.slice()) {
+      const w = cfg.watch[k];
+      if (!w) continue;
+      let anyDone = false, maxP = 0, vanished = false;
+      w.seen = w.seen || {};
+      /* 115 的 task_lists 只返回「下载中+失败」，任务完成后会从列表消失。
+       * 因此：曾出现在列表、后来消失 = 已完成（vanished）。 */
+      (w.hashes || []).forEach(function (h) {
+        const t = byHash[h];
+        if (t) {
+          w.seen[h] = true;
+          if (taskDone(t)) anyDone = true;
+          const p = Math.min(1, Number(t.percentDone) || 0);
+          if (p > maxP) maxP = p;
+        } else if (w.seen[h]) {
+          vanished = true;
+        }
+      });
+      if (anyDone || vanished) {
+        let doneName = '';
+        (w.hashes || []).some(function (h) {
+          const t = byHash[h];
+          if (t && taskDone(t)) { doneName = String(t.name || '').replace(/^【[^】]*】/, ''); return true; }
+          return false;
+        });
+        delete cfg.watch[k];
+        out.done++;
+        notify('offline_done', { title: w.title, name: doneName || w.pickedName });
+        log('ok', '离线完成' + (vanished && !anyDone ? '（任务已从离线列表移出，按完成处理）' : '') + '，同集备选观察结束', w.title);
+        continue;
+      }
+      /* 是否换源：有版本失败，或超过观察时长仍未完成（进度过半宽限 3 倍） */
+      const hasFail = (w.hashes || []).some(function (h) { return byHash[h] && taskFailed(byHash[h]); });
+      const limitMin = maxP >= 0.5 ? watchMin * 3 : watchMin;
+      if (!hasFail && (Date.now() - (w.submitAt || 0)) < limitMin * 60000) continue;
+      try {
+        let gaveup = false;
+        for (let att = 0; att < 3; att++) {
+          const c = await nextCandidate(w);
+          if (!c) { gaveup = true; break; }
+          try {
+            await addTask(c.full, cfg.pid);
+            if (c.hash) { cfg.hashes[c.hash] = Date.now(); pruneHashes(); }
+            w.hashes.push(c.hash);
+            w.tries = (w.tries || 0) + 1;
+            w.submitAt = Date.now();
+            out.degraded++;
+            notify('offline_degraded', { title: w.title, reason: hasFail ? '离线失败' : '超时未完成', name: c.seed.zname, round: w.tries });
+            log('warn', '离线' + (hasFail ? '失败' : '超 ' + limitMin + ' 分钟未完成（进度 ' + Math.round(maxP * 100) + '%）') + '，自动换源重试（第 ' + w.tries + ' 轮备选）', w.title + ' · ' + (c.seed.zname || ''));
+            break;
+          } catch (e2) {
+            if (/重复|已存在|exist/i.test(e2.message)) {
+              if (c.hash) { cfg.hashes[c.hash] = Date.now(); pruneHashes(); }
+              w.hashes.push(c.hash);
+              log('info', '备选磁力已在 115 中存在，换下一个', w.title);
+              continue;
+            }
+            throw e2;
+          }
+        }
+        if (gaveup) {
+          delete cfg.watch[k];
+          out.givenup++;
+          notify('offline_giveup', { title: w.title, reason: '同集备选已全部尝试仍未离线成功' });
+          log('err', '同一' + (w.ep === '_' ? '部影片' : '集') + '的备选磁力已全部尝试仍未离线成功，停止换源（可手动处理）', w.title);
+        }
+      } catch (e) {
+        /* 站点资源已不存在：永远换不了源，直接放弃观察 */
+        if (/不存在|已删除|deleted|404/i.test(String(e.message))) {
+          delete cfg.watch[k];
+          out.givenup++;
+          notify('offline_giveup', { title: w.title, reason: '站点资源已删除' });
+          log('err', '站点资源已不存在，无法换源，停止观察（可手动处理）', w.title);
+        } else {
+          /* 其他站点验证/接口失败：保留观察，下轮再试 */
+          out.errs.push((w.title || k) + ' 换源：' + e.message);
+          if (manual) log('err', '换源失败：' + e.message, w.title);
+        }
+      }
+    }
+    pruneWatch();
+  } finally {
+    running = false;
+    save();
+  }
+  if (manual) log('info', '离线降级检查完成：观察 ' + out.watched + ' · 完成 ' + out.done + ' · 换源 ' + out.degraded + ' · 放弃 ' + out.givenup + (out.errs.length ? ' · 异常 ' + out.errs.length : ''));
+  return out;
+}
+
+async function tick(manual, rescan) {
+  if (running) return { skipped: 'busy' };
+  if (!cfg.cookie) return { skipped: 'no115' };
+  if (!cfg.monitor.on) return { skipped: 'monitor_off' };
+  running = true;
+  /* 站点登录态保活（>24h 有效时零开销直接跳过） */
+  try { await ensureSiteToken(); } catch (e) { /* 保活失败不阻断本轮 */ }
+  cfg.lastRun = Date.now();
+  const out = { added: 0, items: 0, errs: [], seeded: false, rescanned: false };
+  let budget = Math.max(1, Number(cfg.monitor.maxPerRun) || 5);   // 整轮共享预算
+  cfg.retry = cfg.retry || [];
+  try {
+    if (rescan) {
+      cfg.seen = {};                               // 重扫：清空已处理记录，靠 hash 去重避免重复提交
+      out.rescanned = true;
+      log('info', '开始重扫：清空已处理记录，已转过存的不会重复提交');
+    }
+    const branches = (cfg.monitor.branches && cfg.monitor.branches.length ? cfg.monitor.branches : [1]);
+    /* 第一轮：把现有列表整体记为基线，只看不转存 */
+    if (!cfg.monitor.seeded) {
+      let base = 0;
+      for (const sc of branches) {
+        try {
+          const j = await siteApi('/prod/api/v1/getTList?sc=' + sc + '&page=1&limit=25');
+          if (!j || j.code !== 200 || !j.data) continue;
+          ((j.data.list || j.data.data) || []).forEach(function (r) {
+            const code = codeOf(r);
+            if (code && !cfg.seen[code]) { cfg.seen[code] = Date.now(); base++; }
+          });
+        } catch (e) { out.errs.push('基线 sc' + sc + ': ' + e.message); }
+      }
+      pruneSeen();
+      cfg.monitor.seeded = true;
+      out.seeded = true;
+      const baseCodes = Object.keys(cfg.seen);
+      log('info', '监控基线已建立（' + base + ' 条存量不转存：' + baseCodes.slice(0, 8).join(',') + '），之后只转存新片');
+      save();
+      return out;
+    }
+
+    /* 先重试之前失败的（最多 3 次） */
+    for (const r of cfg.retry.slice()) {
+      if (budget <= 0) break;
+      try {
+        const n = await processItem(r.code, r.title);
+        cfg.retry = cfg.retry.filter(function (x) { return x !== r; });
+        out.items++; out.added += n;
+        budget -= 1;
+      } catch (e) {
+        r.tries = (r.tries || 0) + 1;
+        if (r.tries >= 3) {
+          cfg.retry = cfg.retry.filter(function (x) { return x !== r; });
+          log('err', r.title + ' 连续 3 次失败，放弃：' + e.message, r.title);
+        } else {
+          out.errs.push(r.title + ': ' + e.message);
+        }
+        budget -= 1;
+      }
+    }
+
+    /* 再扫各分类的新片 */
+    for (const sc of branches) {
+      if (budget <= 0) break;
+      const j = await siteApi('/prod/api/v1/getTList?sc=' + sc + '&page=1&limit=25');
+      if (!j || j.code !== 200 || !j.data) throw new Error((j && j.message) || '最新资源接口无数据');
+      const now = Date.now();
+      const fresh = [];
+      ((j.data.list || j.data.data) || []).forEach(function (r) {
+        const code = codeOf(r);
+        if (!code) return;
+        if (!cfg.seen[code] && !cfg.retry.some(function (x) { return x.code === code; })) {
+          fresh.push({ code: code, title: r.title || r.zname || code });
+        }
+      });
+      for (const it of fresh) {
+        if (budget <= 0) break;
+        out.items++;
+        try {
+          out.added += await processItem(it.code, it.title);
+          cfg.seen[it.code] = now;                   // 成功才记为已处理
+          pruneSeen();
+          budget -= 1;
+        } catch (e) {
+          const dup = cfg.retry.find(function (x) { return x.code === it.code; });
+          if (!dup) cfg.retry.push({ code: it.code, title: it.title, tries: 1, at: now });
+          out.errs.push(it.title + ': ' + e.message);
+          budget -= 1;
+        }
+      }
+    }
+    if (cfg.retry.length) save();
+    if (manual) log('info', '手动检查完成，新增 ' + out.added + ' 条离线任务' + (cfg.retry.length ? '，' + cfg.retry.length + ' 条待重试' : ''));
+  } catch (e) {
+    if (manual) log('err', '检查失败：' + e.message);
+    out.errs.push(e.message);
+  } finally {
+    running = false;
+    save();
+  }
+  return out;
+}
+
+/* ---------------- 对外接口 ---------------- */
+
+/* 保存 Cookie（首次会生成 token 一次性返回给页面） */
+async function setConfig(cookie) {
+  const old = cfg.cookie;
+  cfg.cookie = String(cookie || '').trim();
+  if (!/^[\w-]+=[^;]+/.test(cfg.cookie.replace(/\s/g, ''))) throw new Error('Cookie 格式不对');
+  try {
+    await checkCookie();
+  } catch (e) {
+    cfg.cookie = old;
+    throw e;
+  }
+  if (!cfg.token) cfg.token = crypto.randomBytes(12).toString('hex');
+  save();
+  log('info', '已绑定 115 账号');
+  return { token: cfg.token, user: cfg.user };
+}
+
+function setMonitor(patch) {
+  const p = patch || {};
+  if (p.branches && Array.isArray(p.branches)) cfg.monitor.branches = p.branches.map(Number).filter(x => x >= 1 && x <= 9).slice(0, 5);
+  if (p.everyMin != null) cfg.monitor.everyMin = Math.min(120, Math.max(5, Number(p.everyMin) || 10));
+  if (p.maxPerRun != null) cfg.monitor.maxPerRun = Math.min(20, Math.max(1, Number(p.maxPerRun) || 5));
+  if (p.seeds === 'all' || p.seeds === 'first') cfg.monitor.seeds = p.seeds;
+  if (p.watchMin != null) cfg.monitor.watchMin = Math.min(360, Math.max(15, Number(p.watchMin) || 60));
+  if (p.watchOn != null) {
+    cfg.monitor.watchOn = p.watchOn === true;
+    log('info', cfg.monitor.watchOn ? '离线失败自动换源已开启' : '离线失败自动换源已关闭');
+  }
+  if (p.on != null) {
+    const turning = !!p.on;
+    if (turning && !cfg.monitor.on) cfg.monitor.seeded = false;   // 重新开启时重记基线
+    cfg.monitor.on = turning;
+    log('info', turning ? '自动转存已开启（每 ' + cfg.monitor.everyMin + ' 分钟检查）' : '自动转存已关闭');
+  }
+  save();
+  arm();
+  return { monitor: Object.assign({}, cfg.monitor) };
+}
+
+function setFolder(pid, folder) {
+  const s = String(pid == null ? '0' : pid).trim();
+  cfg.pid = /^\d+$/.test(s) ? s : '0';             // 保持字符串，避免大数精度丢失
+  cfg.folder = String(folder || '').slice(0, 120);
+  save();
+  log('info', '离线保存目录已设为「' + (cfg.folder || '根目录') + '」');
+  return { pid: cfg.pid, folder: cfg.folder };
+}
+
+/* 页面送来的站点 token：校验 JWT 结构与 app_id 再收，防止乱写破坏监控；
+ * 账号锁定：一旦收到过 token，就只接受同一 user_id 的续期，
+ * 防止知道网址的人用其他账号 token 覆盖监控身份 */
+function setSiteToken(t) {
+  if (!t || typeof t !== 'string') return false;
+  const parts = t.trim().split('.');
+  if (parts.length !== 3) return false;
+  let uid = '';
+  let expNew = 0;
+  try {
+    const p = JSON.parse(Buffer.from(parts[1], 'base64').toString('utf8'));
+    if (p.app_id !== APP_ID) return false;
+    if (!(Number(p.exp) > Math.floor(Date.now() / 1000))) return false;
+    uid = String(p.user_id || p.id || '');
+    expNew = Number(p.exp) || 0;
+  } catch (e) { return false; }
+  if (!cfg.siteUid && cfg.siteToken) {
+    try {
+      const old = JSON.parse(Buffer.from(cfg.siteToken.split('.')[1], 'base64').toString('utf8'));
+      cfg.siteUid = String(old.user_id || old.id || '');
+    } catch (e) { /* 旧 token 解不出就现场锁定新 uid */ }
+  }
+  if (cfg.siteUid && uid && cfg.siteUid !== uid) {
+    log('err', 'site-token 账号不一致（' + uid + '≠' + cfg.siteUid + '），已拒绝');
+    return false;
+  }
+  /* 回退保护：页面拿着旧 token（未续登）同步时不许覆盖更新的 token */
+  const expOld = siteTokenExp();
+  if (expOld && expNew && expNew < expOld) {
+    if (!setSiteToken._lastNoise || Date.now() - setSiteToken._lastNoise > 5 * 60000) {
+      setSiteToken._lastNoise = Date.now();
+      log('info', '收到过期更早的站点 token（页面未续登），已忽略（同类日志 5 分钟内合并）');
+    }
+    return false;
+  }
+  if (uid && !cfg.siteUid) cfg.siteUid = uid;
+  cfg.siteToken = t.trim();
+  save();
+  return true;
+}
+
+function unbind() {
+  cfg.cookie = '';
+  cfg.user = null;
+  cfg.monitor.on = false;
+  cfg.monitor.seeded = false;
+  save();
+  log('info', '已解除 115 绑定');
+}
+
+/* 运行时登记/补登降级观察（免停服）：{ code, title, ep, hashes, name, submitAt(ms,可缺省=现在) } */
+function watchRegister(e) {
+  if (!e || !e.code) throw new Error('缺少 code（站点资源 id）');
+  const ep = (e.ep != null && e.ep !== '') ? String(e.ep) : '_';
+  const k = watchKey(e.code, ep);
+  const w = cfg.watch[k] || { code: String(e.code), title: String(e.title || ''), ep: ep, hashes: [], tries: 0 };
+  if (e.title) w.title = String(e.title);
+  String(e.hashes || '').split(/[^0-9a-zA-Z]+/).forEach(function (h) {
+    if (h && w.hashes.indexOf(h.toLowerCase()) < 0) w.hashes.push(h.toLowerCase());
+  });
+  if (e.name) w.pickedName = String(e.name);
+  const sa = Number(e.submitAt) || 0;
+  w.submitAt = sa > 1e12 ? sa : (sa ? sa * 1000 : Date.now());   // 兼容秒/毫秒时间戳
+  cfg.watch[k] = w;
+  pruneWatch();
+  save();
+  log('info', '手工登记离线观察（' + w.hashes.length + ' 个 hash，提交 ' + new Date(w.submitAt).toTimeString().slice(0, 5) + '）', w.title);
+  return w;
+}
+
+function status() {
+  return {
+    on: !!cfg.cookie,
+    user: cfg.user,
+    pid: cfg.pid,
+    folder: cfg.folder,
+    monitor: Object.assign({}, cfg.monitor),
+    lastRun: cfg.lastRun || 0,
+    siteExp: siteTokenExp(),
+    retry: (cfg.retry || []).length,
+    watch: Object.keys(cfg.watch || {}).length,
+    log: cfg.log.slice(0, 30),
+    added: Object.keys(cfg.hashes).length
+  };
+}
+
+function arm() {
+  if (timer) clearInterval(timer);
+  timer = setInterval(function () { tick(false).catch(function () {}); }, Math.max(5, Number(cfg.monitor.everyMin) || 10) * 60000);
+}
+
+function start() {
+  load();
+  arm();
+  setInterval(function () { watchTick(false).catch(function () {}); }, 5 * 60000);   // 每 5 分钟查一次离线降级
+  setTimeout(function () { tick(false).catch(function () {}); }, 25000);             // 启动半分钟后先跑一轮监控
+  setTimeout(function () { watchTick(false).catch(function () {}); }, 40000);        // 启动 40 秒后先查一轮降级
+}
+
+module.exports = {
+  start: start, load: load, save: save, token: token,
+  setConfig: setConfig, setMonitor: setMonitor, setFolder: setFolder,
+  setSiteToken: setSiteToken, unbind: unbind, status: status,
+  tick: tick, watchTick: watchTick, watchRegister: watchRegister, dirList: dirList, addTask: addTask,
+  pickBest: pickBest, isIsoSeed: isIsoSeed, isIsoFile: isIsoFile, isVideoFile: isVideoFile, isTsFile: isTsFile, epKey: epKey,
+  siteExp: siteTokenExp, ensureSiteToken: ensureSiteToken,
+  fetchLoginCaptcha: fetchLoginCaptcha, loginSite: loginSite,
+  parseShareLinks: parseShareLinks, shareWalk: shareWalk, saveShare: saveShare, fmtSize: fmtSize,
+  setNotify: setNotify
+};

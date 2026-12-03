@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1">
+<meta name="theme-color" content="#F6F6F8">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="description" content="资源库 —— 电影、剧集海报墙与网盘/磁力资源聚合">
+<title>资源库</title>
+<link rel="preconnect" href="https://img.mvinfo.homes" crossorigin>
+<link rel="dns-prefetch" href="https://img.mvinfo.homes">
+<link rel="preconnect" href="https://www.0bt0.com" crossorigin>
+<link rel="dns-prefetch" href="https://www.0bt0.com">
+<link rel="stylesheet" href="css/app.css?v=20261201m">
+<link rel="manifest" href="manifest.webmanifest">
+</head>
+<body>
+
+<!-- ========== 顶栏 ========== -->
+<header class="head">
+  <div class="brand" id="brand">资源库</div>
+  <div class="search">
+    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+      <circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21" stroke-linecap="round"/>
+    </svg>
+    <input id="searchInput" type="search" placeholder="搜索电影/剧集关键词" enterkeyhint="search" autocomplete="off">
+  </div>
+  <button class="icon-btn" id="filterBtn" aria-label="筛选">
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9">
+      <path d="M4 6h16M7 12h10M10 18h4" stroke-linecap="round"/>
+    </svg>
+  </button>
+  <button class="chip-btn" id="exportBtn">导出</button>
+</header>
+
+<!-- ========== 主 Tab ========== -->
+<nav class="tabs" id="tabs">
+  <button class="tab active" data-tab="0">电影大全</button>
+  <button class="tab" data-tab="1">电视剧大全</button>
+  <button class="tab" data-tab="2">最新资源</button>
+</nav>
+
+<!-- 最新资源分支条（电影/电视剧/近日热门/本周热门/本月热门，由脚本填充） -->
+<div class="cat-row" id="catRow" hidden></div>
+
+<!-- ========== 内容 ========== -->
+<main class="content">
+  <section class="view active" id="viewList">
+    <div class="grid" id="grid"></div>
+    <div class="rows" id="rowList" hidden></div>
+    <div class="loading" id="listLoading"><div class="spinner"></div></div>
+    <div class="empty" id="listEmpty" hidden></div>
+  </section>
+
+  <section class="view" id="viewDetail">
+    <button class="chip-btn ghost" id="backBtn" style="margin:10px 14px 0">‹ 返回资源库</button>
+    <div id="detailBody"></div>
+  </section>
+
+</main>
+
+<!-- ========== 翻页条 ========== -->
+<div class="pager" id="pager" hidden>
+  <button id="prevPage" aria-label="上一页">‹</button>
+  <span id="pageInfo">1 / 1</span>
+  <button id="nextPage" aria-label="下一页">›</button>
+</div>
+
+<!-- ========== 筛选弹层 ========== -->
+<div class="sheet-mask" id="sheetMask"></div>
+<div class="sheet" id="filterSheet">
+  <h4>筛选</h4>
+  <div id="filterBody"></div>
+  <div class="sheet-actions">
+    <button class="cancel" id="filterCancel">取消</button>
+    <button class="ok" id="filterApply">应用</button>
+  </div>
+</div>
+
+<!-- ========== 自动续登弹层（账号密码内置，只需填算式结果） ========== -->
+<div class="sheet-mask" id="loginMask"></div>
+<div class="sheet" id="loginSheet">
+  <h4 id="lgTitle">登录已过期，正在自动续登</h4>
+  <div class="login-form">
+    <div class="gate-tip" id="lgTip">账号密码已内置，只需填一下下面算式的结果。</div>
+    <label class="lf">算式结果
+      <div class="cap-row">
+        <input id="lgCode" type="text" inputmode="numeric" autocomplete="off" placeholder="填计算结果" enterkeyhint="done">
+        <img id="lgCapImg" alt="验证码" title="点击刷新">
+      </div>
+    </label>
+    <div class="login-err" id="lgErr" hidden></div>
+    <div class="login-hint" id="lgHint">登录全程在后台完成，通过后会接上你刚才的操作。</div>
+    <div class="lg-manual" id="lgManual" hidden>
+      <label class="lf">账号
+        <input id="lgUser" type="text" autocomplete="username" placeholder="邮箱或用户名">
+      </label>
+      <label class="lf">密码
+        <input id="lgPass" type="password" autocomplete="current-password" placeholder="登录密码">
+      </label>
+    </div>
+  </div>
+  <div class="sheet-actions">
+    <button class="cancel" id="lgCancel">稍后</button>
+    <button class="ok" id="lgSubmit">登录</button>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<!-- ========== 观看验证弹层（站点风控） ========== -->
+<div class="sheet-mask" id="gateMask"></div>
+<div class="sheet" id="gateSheet">
+  <h4 id="gateTitle">观看验证</h4>
+  <div class="login-form">
+    <div class="gate-tip" id="gateTip">站点限制，连续浏览一定数量后会要求验证。</div>
+
+    <!-- 自动识别态 -->
+    <div class="gate-auto" id="gateAuto">
+      <div class="spinner"></div>
+      <div class="gate-auto-txt" id="gateAutoTxt">正在自动识别验证码…</div>
+      <div class="gate-auto-sub" id="gateAutoSub">无需操作，通过后自动继续</div>
+    </div>
+
+    <!-- 手动兜底态（自动识别失败后才出现） -->
+    <div id="gateManual" hidden>
+      <div class="gate-cap-wrap">
+        <img id="gateCapImg" alt="验证码" title="点击刷新">
+      </div>
+      <label class="lf">输入验证码
+        <input id="gateCode" type="text" autocomplete="off" maxlength="6" placeholder="输入图中 5 个字符">
+      </label>
+      <div class="gate-auto-sub">看不清可以点图片换一张</div>
+    </div>
+
+    <div class="login-err" id="gateErr" hidden></div>
+  </div>
+  <div class="sheet-actions" id="gateActions" hidden>
+    <button class="cancel" id="gateCancel">取消</button>
+    <button class="ok" id="gateSubmit">验证</button>
+  </div>
+</div>
+
+<script src="js/config.js?v=20261201m"></script>
+<script src="js/cache.js?v=20261201m"></script>
+<script src="js/api.js?v=20261201m"></script>
+<script src="js/magnet.js?v=20261201m"></script>
+<script src="js/localdb.js?v=20261201m"></script>
+<script src="js/locallib.js?v=20261201m"></script>
+<script src="js/sync.js?v=20261201m"></script>
+<script src="js/cloud115.js?v=20261201m"></script>
+<script src="js/app.js?v=20261201m"></script>
+</body>
+</html>

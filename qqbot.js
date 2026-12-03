@@ -1,0 +1,602 @@
+/* QQ 官方机器人（q.qq.com）接入模块
+ *
+ * 功能：监控群聊/单聊消息里的 115 分享链接，自动转存到 115「待归档」文件夹。
+ *
+ * 机制：
+ *   AppID + AppSecret → access_token（约 2 小时有效，自动刷新）
+ *   → GET /gateway/bot 拿 wss 地址 → WebSocket 连接（intents 1<<25：群聊+单聊事件）
+ *   → GROUP_AT_MESSAGE_CREATE / C2C_MESSAGE_CREATE → 提取 115 分享链接
+ *   → lib115.saveShare 转存 → 被动回复（带 msg_id，不占主动消息额度）
+ *
+ * 配置存 server-data/qqbot.json（含 AppSecret，注意保管）。
+ * 官方限制：群聊里机器人只能收到 @它 的消息——群友发链接时需 @机器人。
+ */
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const https = require('https');
+const http = require('http');
+const WebSocket = require('ws');
+const L115 = require('./lib115');
+
+const DATA_DIR = process.env.SYNC_DIR || path.join(__dirname, 'server-data');
+const CFG_FILE = path.join(DATA_DIR, 'qqbot.json');
+const API = 'https://api.sgroup.qq.com';
+const INTENT_GROUP_C2C = 1 << 25;   // GROUP_AT_MESSAGE_CREATE / C2C_MESSAGE_CREATE 等
+const MAX_LOG = 100;
+const MAX_DONE = 500;
+
+let cfg = null;
+let ws = null;
+let seq = 0;
+let hbTimer = null;
+let accessToken = '';
+let tokenExp = 0;
+let retryTimer = null;
+let retryDelay = 3000;
+let connected = false;
+let msgSeq = {};
+let otherDriveTip = {};
+let recent = new Map();
+let queue = Promise.resolve();
+
+/* ---------------- 存取 ---------------- */
+
+function load() {
+  try { cfg = JSON.parse(fs.readFileSync(CFG_FILE, 'utf8')); } catch (e) { cfg = null; }
+  if (!cfg) cfg = {};
+  cfg.appId = String(cfg.appId || '');
+  cfg.secret = String(cfg.secret || '');
+  cfg.botQq = String(cfg.botQq || '');
+  cfg.on = cfg.on === true;
+  cfg.groups = Array.isArray(cfg.groups) ? cfg.groups.slice(0, 50) : [];
+  cfg.done = cfg.done || {};
+  cfg.log = cfg.log || [];
+  cfg.activeGroups = cfg.activeGroups || {};   // 记住发过消息的群 openid（主动汇报目标）
+  cfg.skipIso = cfg.skipIso !== false;         // 转存时剔除 ISO 原盘（默认开，false 关闭）
+  cfg.skipTs = cfg.skipTs !== false;           // 转存时剔除 .ts 视频流文件（默认开，false 关闭）
+  cfg.maxShareSize = Number(cfg.maxShareSize) || 1099511627776;   // 单个分享总大小上限，字节（默认 1TB，0=不限）
+  cfg.videoOnlyGroups = Array.isArray(cfg.videoOnlyGroups) ? cfg.videoOnlyGroups.map(String).slice(0, 20) : [];
+  // videoOnlyGroups：启用「仅转存视频文件」防投毒规则的群 openid 列表（QQ 群 openid 为机器人维度固定值）
+}
+
+function save() {
+  /* 原子写：写一半被 kill 不会留下截断的 JSON（截断会导致 load 失败、appId/secret 静默清空） */
+  try {
+    const tmp = CFG_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(cfg));
+    fs.renameSync(tmp, CFG_FILE);
+  } catch (e) { /* 忽略 */ }
+}
+
+let saveTimer = null;
+function saveSoon() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(function () { saveTimer = null; save(); }, 500);
+}
+
+function log(type, msg, detail) {
+  cfg.log.unshift({ at: Date.now(), type: type, msg: String(msg).slice(0, 300), detail: detail ? String(detail).slice(0, 200) : '' });
+  if (cfg.log.length > MAX_LOG) cfg.log.length = MAX_LOG;
+  saveSoon();
+}
+
+/* ---------------- HTTP 基础 ---------------- */
+
+function raw(url, opts) {
+  opts = opts || {};
+  return new Promise(function (resolve, reject) {
+    let u;
+    try { u = new URL(url); } catch (e) { reject(new Error('bad url')); return; }
+    const mod = u.protocol === 'https:' ? https : http;
+    const headers = Object.assign({ 'Accept': 'application/json' }, opts.headers || {});
+    const r = mod.request(u, { method: opts.method || 'GET', headers: headers, timeout: 20000 }, function (res) {
+      const chunks = [];
+      res.on('data', function (c) { chunks.push(c); });
+      res.on('end', function () { resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }); });
+    });
+    r.on('timeout', function () { r.destroy(new Error('请求超时')); });
+    r.on('error', reject);
+    if (opts.body) r.write(opts.body);
+    r.end();
+  });
+}
+
+/* ---------------- token / 网关 ---------------- */
+
+async function fetchToken(force) {
+  if (!cfg.appId || !cfg.secret) throw new Error('缺少 AppID / AppSecret');
+  if (!force && accessToken && Date.now() < tokenExp - 600000) return accessToken;
+  const res = await raw('https://bots.qq.com/app/getAppAccessToken', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ appId: cfg.appId, clientSecret: cfg.secret })
+  });
+  let j;
+  try { j = JSON.parse(res.text); } catch (e) { throw new Error('token 返回异常：' + res.text.slice(0, 120)); }
+  if (!j.access_token) throw new Error('获取 access_token 失败：' + (j.message || j.code || res.text.slice(0, 120)));
+  accessToken = j.access_token;
+  tokenExp = Date.now() + (Number(j.expires_in) || 7200) * 1000;
+  return accessToken;
+}
+
+async function gatewayUrl() {
+  const res = await raw(API + '/gateway/bot', { headers: { Authorization: 'QQBot ' + accessToken } });
+  if (res.status !== 200) throw new Error('网关 HTTP ' + res.status + '：' + res.text.slice(0, 120));
+  const j = JSON.parse(res.text);
+  if (!j.url) throw new Error('网关返回异常');
+  return j.url;
+}
+
+/* ---------------- WebSocket 会话 ---------------- */
+
+function wsSend(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+}
+
+function scheduleRetry() {
+  if (!cfg.on) return;
+  if (retryTimer) return;
+  retryTimer = setTimeout(function () {
+    retryTimer = null;
+    connect();
+  }, retryDelay);
+  retryDelay = Math.min(retryDelay * 2, 120000);
+}
+
+function stopHeartbeat() {
+  if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
+}
+
+function connect() {
+  if (!cfg.on || !cfg.appId || !cfg.secret) return;
+  stopHeartbeat();
+  fetchToken(true)
+    .then(function (tok) { return gatewayUrl(); })
+    .then(function (url) {
+      /* 连接时带上鉴权头（部分网关要求），X-Union-Appid 标识应用 */
+      ws = new WebSocket(url, { headers: { Authorization: 'QQBot ' + accessToken, 'X-Union-Appid': cfg.appId } });
+      ws.on('open', function () { /* 等 Hello */ });
+      ws.on('message', function (buf) {
+        let p;
+        try { p = JSON.parse(buf.toString('utf8')); } catch (e) { return; }
+        handleOp(p);
+      });
+      ws.on('close', function (code, reason) {
+        connected = false;
+        stopHeartbeat();
+        if (cfg.on) { log('warn', '连接断开 code=' + code + (reason ? ' reason=' + reason : ''), Math.round(retryDelay / 1000) + 's 后重连'); scheduleRetry(); }
+      });
+      ws.on('error', function (e) { log('error', 'WebSocket 错误：' + e.message); });
+    })
+    .catch(function (e) {
+      log('error', '连接失败：' + e.message);
+      scheduleRetry();
+    });
+}
+
+function handleOp(p) {
+  if (p.op === 10) {                        // Hello：开始心跳并鉴权
+    const hb = Number(p.d && p.d.heartbeat_interval) || 30000;
+    /* token 必须是字符串格式 "QQBot <AccessToken>"（对象格式会 4004 Authentication fail） */
+    wsSend({ op: 2, d: { token: 'QQBot ' + accessToken, intents: INTENT_GROUP_C2C, shard: [0, 1], properties: {} } });
+    stopHeartbeat();
+    hbTimer = setInterval(function () { wsSend({ op: 1, d: seq }); }, hb);
+  } else if (p.op === 0) {                  // Dispatch
+    seq = p.s;
+    if (p.t === 'READY') {
+      connected = true;
+      retryDelay = 3000;
+      log('ok', '机器人已连接（群聊/单聊事件监听中）');
+    } else if (p.t === 'GROUP_AT_MESSAGE_CREATE' || p.t === 'C2C_MESSAGE_CREATE' || p.t === 'GROUP_MESSAGE_CREATE') {
+      onMessage(p.t, p.d || {}).catch(function (e) { log('error', '消息处理异常：' + e.message); });
+    }
+  } else if (p.op === 11) {                 // 心跳 ACK，无需处理
+  } else if (p.op === 7 || p.op === 9) {    // 要求重连 / 会话失效
+    try { ws.close(); } catch (e) { connected = false; stopHeartbeat(); scheduleRetry(); }
+  }
+}
+
+/* ---------------- 消息处理 ---------------- */
+
+function fmtTime(t) {
+  const d = new Date(Number(t) || Date.now());
+  return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+}
+
+function pruneRecent() {
+  if (recent.size <= 300) return;
+  const keys = [...recent.keys()];
+  keys.slice(0, keys.length - 300).forEach(function (k) { recent.delete(k); });
+}
+
+function pruneDone() {
+  const keys = Object.keys(cfg.done);
+  if (keys.length <= MAX_DONE) return;
+  keys.sort(function (a, b) { return cfg.done[a] - cfg.done[b]; });
+  keys.slice(0, keys.length - MAX_DONE).forEach(function (k) { delete cfg.done[k]; });
+}
+
+/* 编号键帽 1️⃣~9️⃣，超 10 用 🔟/▪️ */
+const CAPS = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣', '9️⃣', '🔟'];
+function cap(i) { return i < 10 ? CAPS[i] : '▪️' + (i + 1); }
+
+/* 115 原始报错 → 群友看得懂的提示（日志仍记原始错误） */
+function friendlyErr(m) {
+  m = String(m || '');
+  if (/已接收|无需重复接收/.test(m)) return '该分享之前已转存过，无需重复处理';
+  if (/过期|失效|已取消|不存在|已删除|已封/.test(m)) return '分享链接已失效（分享方取消、过期或删除），转存不了';
+  if (/访问码|密码|提取码/i.test(m)) return '访问码不对，让分享方确认一下密码';
+  if (/空间|容量|不足/.test(m)) return '115 账号空间不足，清理后再试';
+  if (/风控|频繁|稍后|重试/.test(m)) return '115 临时限制操作，稍后重发这条链接即可';
+  return m;
+}
+
+/* 被动回复：QQ 单条文本有长度上限，超长按段落边界自动分片（同一 msg_id 被动回复上限 5 条） */
+async function reply(chatId, isGroup, msgId, content) {
+  if (!chatId || !msgId) return;
+  const text = String(content);
+  const MAXLEN = 700;
+  const parts = [];
+  if (text.length <= MAXLEN) {
+    parts.push(text);
+  } else {
+    let rest = text.trim();
+    while (rest.length) {
+      if (rest.length <= MAXLEN || parts.length === 4) {
+        /* 第 5 片兜底：再长也截断（msg_id 被动回复最多 5 条） */
+        parts.push(rest.length > MAXLEN ? rest.slice(0, MAXLEN) + '\n…（过长截断）' : rest);
+        rest = '';
+        break;
+      }
+      let cut = rest.lastIndexOf('\n\n', MAXLEN);
+      if (cut < 200) cut = MAXLEN;   /* 找不到段落边界就硬切 */
+      parts.push(rest.slice(0, cut).trim());
+      rest = rest.slice(cut).trim();
+    }
+  }
+  const path = isGroup ? '/v2/groups/' + encodeURIComponent(chatId) + '/messages' : '/v2/users/' + encodeURIComponent(chatId) + '/messages';
+  for (const p of parts) {
+    const n = (msgSeq[msgId] || 0) + 1;
+    if (n > 5) {
+      /* 官方限制：同一 msg_id 最多被动回复 5 次（分片+限流提示可能累计超限） */
+      log('warn', '同一消息回复已达 5 条上限，剩余内容不再发送（QQ 被动回复限制）', String(p).slice(0, 60));
+      return;
+    }
+    msgSeq[msgId] = n;
+    if (Object.keys(msgSeq).length > 500) { msgSeq = {}; msgSeq[msgId] = n; }
+    try {
+      const res = await raw(API + path, {
+        method: 'POST',
+        headers: Object.assign({ 'Content-Type': 'application/json', Authorization: 'QQBot ' + accessToken }, {}),
+        body: JSON.stringify({ content: p, msg_type: 0, msg_id: msgId, msg_seq: n })
+      });
+      if (res.status !== 200 && res.status !== 202) {
+        log('error', '回复失败 HTTP ' + res.status + '：' + res.text.slice(0, 150));
+        /* token 可能刚好过期，刷新后重试一次 */
+        if (res.status === 401 || res.status === 499) {
+          await fetchToken(true);
+          await raw(API + path, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'QQBot ' + accessToken }, body: JSON.stringify({ content: p, msg_type: 0, msg_id: msgId, msg_seq: n }) });
+        }
+      }
+    } catch (e) {
+      log('error', '回复异常：' + e.message);
+    }
+    if (parts.length > 1) await new Promise(function (r) { setTimeout(r, 300); });   /* 分片间隔，防频控 */
+  }
+}
+
+/* ---------------- 主动汇报（机器人 → 群） ----------------
+ * 转存回馈走被动回复（带 msg_id，不占主动消息额度）；
+ * 磁力离线提交与最终离线状态走主动消息。
+ * 平台对主动消息有频控：事件先进缓冲，合并后每 3 分钟最多推 1 条。 */
+
+let notifyBuf = [];
+let lastPush = 0;
+let flushing = false;
+
+function handleNotify(type, data) {
+  if (type === 'magnet' || type === 'offline_done' || type === 'offline_degraded' || type === 'offline_giveup') {
+    notifyBuf.push({ type: type, data: data || {}, at: Date.now() });
+    if (notifyBuf.length > 200) notifyBuf = notifyBuf.slice(-200);
+    log('info', '事件入队 ' + type + '（缓冲 ' + notifyBuf.length + ' 条）', String((data || {}).title || '').slice(0, 30));
+  } else {
+    log('warn', '忽略未知通知类型 ' + type);
+  }
+}
+
+function brief(arr, max) {
+  let s = arr.slice(0, max || 5).join('\n');
+  if (arr.length > (max || 5)) s += '\n…等共 ' + arr.length + ' 个';
+  return s;
+}
+
+function fmtNotify(list) {
+  const m = [], d = [], g = [], v = [];
+  (list || []).forEach(function (n) {
+    const dt = n.data || {};
+    const title = String(dt.title || '').slice(0, 50);
+    const nm = String(dt.name || '').replace(/^【[^】]*】/, '').slice(0, 45);
+    if (n.type === 'magnet') m.push('📥 ' + (title || nm) + (nm && nm !== title ? ' · ' + nm : ''));
+    else if (n.type === 'offline_done') d.push('✅ ' + (title || nm) + (nm && nm !== title ? ' · ' + nm : ''));
+    else if (n.type === 'offline_degraded') g.push('⇄ ' + title + ' ' + String(dt.reason || '离线失败/超时') + '，已换备选重试（第 ' + (dt.round || 1) + ' 轮）');
+    else if (n.type === 'offline_giveup') v.push('❌ ' + title + '（' + String(dt.reason || '备选已全部尝试') + '）');
+  });
+  const parts = [];
+  if (m.length) parts.push('📥 已提交 115 离线 ' + m.length + ' 个：\n' + brief(m, 5));
+  if (d.length) parts.push('✅ 离线完成 ' + d.length + ' 个：\n' + brief(d, 5));
+  if (g.length) parts.push('⇄ 离线换源 ' + g.length + ' 个：\n' + brief(g, 5));
+  if (v.length) parts.push('❌ 换源放弃 ' + v.length + ' 个：\n' + brief(v, 5));
+  return parts.join('\n\n');
+}
+
+function pushTargets() {
+  if (cfg.groups && cfg.groups.length) return cfg.groups.slice();
+  const now = Date.now();
+  return Object.keys(cfg.activeGroups).filter(function (g) { return now - cfg.activeGroups[g] < 7 * 86400000; });
+}
+
+async function pushToGroups(content) {
+  const targets = pushTargets();
+  if (!targets.length) {
+    log('info', '主动汇报未发送：还没有记住的群（群友在群里发条消息即可）', String(content).slice(0, 60));
+    return { sent: 0, reason: 'no_group' };
+  }
+  let sent = 0;
+  for (const gid of targets) {
+    const path1 = '/v2/groups/' + encodeURIComponent(gid) + '/messages';
+    const body = JSON.stringify({ content: String(content).slice(0, 1000), msg_type: 0 });
+    try {
+      let res = await raw(API + path1, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'QQBot ' + accessToken }, body: body });
+      if (res.status === 401 || res.status === 499) {
+        await fetchToken(true);
+        res = await raw(API + path1, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'QQBot ' + accessToken }, body: body });
+      }
+      if (res.status === 200 || res.status === 202) sent++;
+      else log('error', '主动汇报失败 HTTP ' + res.status + '：' + res.text.slice(0, 150), gid);
+    } catch (e) {
+      log('error', '主动汇报异常：' + e.message, gid);
+    }
+    await new Promise(function (r) { setTimeout(r, 800); });
+  }
+  return { sent: sent };
+}
+
+async function flushNotify() {
+  if (flushing || !notifyBuf.length) return;
+  const sincePush = Math.round((Date.now() - lastPush) / 1000);
+  if (Date.now() - lastPush < 3 * 60000) {
+    log('debug', '推送节流中（距上次 ' + sincePush + 's，缓冲 ' + notifyBuf.length + ' 条）');
+    return;
+  }
+  log('debug', 'flush 触发：缓冲 ' + notifyBuf.length + ' 条，距上次推送 ' + sincePush + 's');
+  flushing = true;
+  const buf = notifyBuf;
+  notifyBuf = [];
+  try {
+    if (!cfg.appId || !cfg.secret || !cfg.on) return;
+    await fetchToken().catch(function () {});
+    const text = fmtNotify(buf);
+    if (!text) return;
+    const r = await pushToGroups(text);
+    lastPush = Date.now();
+    if (r.sent) log('info', '已推送主动汇报（' + buf.length + ' 条事件 → ' + r.sent + ' 个群）', text.slice(0, 100));
+    else if (r.reason !== 'no_group') notifyBuf = buf.concat(notifyBuf);   // 发送失败：放回缓冲下轮重试
+  } catch (e) {
+    log('error', 'flushNotify 异常：' + e.message);
+    notifyBuf = buf.concat(notifyBuf);
+  } finally {
+    flushing = false;
+  }
+}
+
+async function notifyTest(text) {
+  await fetchToken(true).catch(function () {});
+  const r = await pushToGroups(String(text || '📡 资源库机器人主动汇报通道测试成功！'));
+  if (r.sent) lastPush = Date.now();
+  return r;
+}
+
+async function onMessage(type, d) {
+  const isGroup = type !== 'C2C_MESSAGE_CREATE';
+  const isBulk = type === 'GROUP_MESSAGE_CREATE';   // 全量群消息（平台开启「接收所有消息」后），无需 @
+  const msgId = String(d.id || '');
+  const chatId = isGroup ? String(d.group_openid || '') : String(d.user_openid || (d.author && d.author.user_openid) || '');
+  const text = String(d.content || '').replace(/<@!?\d+>/g, '').trim();
+
+  if (msgId) {
+    if (recent.has(msgId)) return;
+    recent.set(msgId, Date.now());
+    pruneRecent();
+  }
+  /* 记忆发过消息的群 openid：主动汇报（离线提交/最终状态）发给这些群 */
+  if (isGroup && chatId) {
+    cfg.activeGroups[chatId] = Date.now();
+    const gk = Object.keys(cfg.activeGroups);
+    if (gk.length > 50) {
+      gk.sort(function (a, b) { return cfg.activeGroups[a] - cfg.activeGroups[b]; });
+      gk.slice(0, gk.length - 50).forEach(function (k) { delete cfg.activeGroups[k]; });
+    }
+    save();
+  }
+  if (isGroup && cfg.groups.length && !cfg.groups.includes(String(d.group_openid))) return;
+
+  const links = L115.parseShareLinks(text);
+  if (!links.length) {
+    /* 非 115 网盘链接（百度/夸克/阿里等）：友好提示一次，防刷屏（同群 60 秒内只提示一次） */
+    const OTHER_DRIVE = /(pan\.baidu\.com\/s\/|aliyundrive\.com|alipan\.com|pan\.quark\.cn|pan\.xunlei\.com|cloud\.189\.cn|caiyun\.139\.com)/i;
+    if (OTHER_DRIVE.test(text)) {
+      const key = 'oth_' + chatId;
+      const now = Date.now();
+      otherDriveTip = otherDriveTip || {};
+      if (!otherDriveTip[key] || now - otherDriveTip[key] > 60000) {
+        otherDriveTip[key] = now;
+        if (msgId) await reply(chatId, isGroup, msgId, 'ℹ️ 检测到非 115 网盘的分享链接（如百度/夸克/阿里云盘），本机器人只支持 115 分享链接的自动转存，该链接已忽略。');
+      }
+      return;
+    }
+    if (isBulk) return;                                  // 全量群消息：没有链接一律静默
+    /* 被 @ 但没有链接：给一句使用提示 */
+    if (text && !/^帮助$|^用法$|^菜单$/.test(text)) return;
+    await reply(chatId, isGroup, msgId, '发送 115 分享链接（可带密码），我会自动转存到「待归档」文件夹。');
+    return;
+  }
+
+  /* 一条消息可能带多个链接：全部处理，已转存过的跳过。
+   * 「要ISO」豁免：消息带「要ISO/要原盘」时，本次不过滤 ISO 且忽略已转存记录。
+   * 防投毒规则：videoOnlyGroups 里的群只转存视频文件，其余自动剔除（无豁免，硬规则） */
+  const forceIso = /要\s*iso|要原盘|收原盘/i.test(text);
+  const videoOnly = isGroup && cfg.videoOnlyGroups.indexOf(chatId) >= 0;
+  const maxShareSize = cfg.maxShareSize;
+  const pending = links.filter(function (l) { return forceIso || !cfg.done[l.share_code]; });
+  const skipped = links.length - pending.length;
+  if (!pending.length) {
+    await reply(chatId, isGroup, msgId, '⏭️ 这条消息里的 ' + links.length + ' 个分享之前都已转存过。');
+    return;
+  }
+  log('info', '收到 ' + pending.length + ' 个 115 分享' + (skipped ? '（跳过已存 ' + skipped + ' 个）' : '') + (pending.some(function (l) { return l.receive_code; }) ? '（带密码）' : ''), isGroup ? '群消息' : '私聊');
+
+  /* 编号键帽 1️⃣~9️⃣，超 10 用 🔟/▪️（模块顶层定义，见 cap/friendlyErr） */
+
+  queue = queue.then(async function () {
+    const okList = [], skipList = [], failList = [];
+    let hitThrottle = false;
+    const waits = [60, 180, 300, 600];   /* 限流重试间隔 1min→3min→5min→10min */
+    for (let i = 0; i < pending.length; i++) {
+      const lk = pending[i];
+      let r = null, failMsg = '';
+      for (let t = 0; t <= waits.length; t++) {
+        if (t > 0) {
+          if (!hitThrottle) {
+            hitThrottle = true;
+            await reply(chatId, isGroup, msgId, '⏳ 115 临时限流，正在自动重试（最长约 20 分钟），完成后我会回复结果。');
+          }
+          log('warn', '115 限流，' + waits[t - 1] + 's 后自动重试（第 ' + t + '/' + waits.length + ' 次）', lk.share_code);
+          await new Promise(function (rr) { setTimeout(rr, waits[t - 1] * 1000); });
+        }
+        try { r = await L115.saveShare({ share_code: lk.share_code, receive_code: lk.receive_code, skipIso: !forceIso && cfg.skipIso, skipTs: cfg.skipTs, videoOnly: videoOnly, maxShareSize: maxShareSize }); break; }
+        catch (e) {
+          failMsg = String(e.message);
+          if (!/HTTP 40[35]/.test(failMsg)) break;   /* 非限流错误不再重试 */
+        }
+      }
+      if (r && r.saved === 0 && r.oversize > 0) {
+        /* 超大包：整个分享超过大小上限，跳过 */
+        cfg.done[lk.share_code] = Date.now();
+        pruneDone();
+        save();
+        log('info', '分享总大小超限，已跳过（' + L115.fmtSize(r.oversize) + ' > 上限 ' + L115.fmtSize(r.limitUsed) + '）', r.title || lk.share_code);
+        skipList.push('⛔ ' + String(r.title || lk.share_code).slice(0, 55) + '\n　分享总大小 ' + L115.fmtSize(r.oversize) + ' 超过上限 ' + L115.fmtSize(r.limitUsed) + '，已按规则跳过');
+      } else if (r && r.saved === 0 && (r.skipped > 0 || r.tsSkipped > 0 || r.videoOnly > 0)) {
+        /* 全部为 ISO 原盘 / TS 视频流 / 非视频文件：记 done 防重复处理，提示跳过（不记 fail） */
+        cfg.done[lk.share_code] = Date.now();
+        pruneDone();
+        save();
+        const parts = [];
+        if (r.skipped > 0) parts.push('ISO 原盘 ' + r.skipped + ' 个 · ' + L115.fmtSize(r.skippedSize));
+        if (r.tsSkipped > 0) parts.push('TS 视频 ' + r.tsSkipped + ' 个 · ' + L115.fmtSize(r.tsSkippedSize));
+        if (r.videoOnly > 0) parts.push('非视频 ' + r.videoOnly + ' 个 · ' + L115.fmtSize(r.videoOnlySize));
+        const skipReason = '全部被过滤（' + parts.join('，') + '），已按规则跳过';
+        log('info', '已全部跳过：' + skipReason, r.title || lk.share_code);
+        skipList.push('⏭️ ' + String(r.title || lk.share_code).slice(0, 55) + '\n　' + skipReason);
+      } else if (r) {
+        cfg.done[lk.share_code] = Date.now();
+        pruneDone();
+        save();
+        log('ok', '转存成功 ' + r.files + ' 个文件 ' + L115.fmtSize(r.size) + (r.skipped ? '（剔除 ISO ' + r.skipped + ' 个 ' + L115.fmtSize(r.skippedSize) + '）' : ''), r.title || lk.share_code);
+        /* 排版：编号键帽 + 标题行 / 💾 信息行 / 🗑 剔除行（条目间由汇总处加空行） */
+        let line = cap(okList.length) + ' ' + String(r.title || lk.share_code).slice(0, 55);
+        line += '\n　💾 ' + r.files + ' 个文件 · ' + L115.fmtSize(r.size);
+        if (r.skipped > 0) {
+          line += '\n　🗑 已剔除 ' + r.skipped + ' 个 ISO 原盘（' + L115.fmtSize(r.skippedSize) + '）';
+          if (r.skippedNames && r.skippedNames.length) line += '\n　　↳ ' + r.skippedNames.join('、').slice(0, 90);
+        }
+        if (r.tsSkipped > 0) {
+          line += '\n　✂️ 已剔除 ' + r.tsSkipped + ' 个 TS 视频文件（' + L115.fmtSize(r.tsSkippedSize) + '）';
+          if (r.tsSkippedNames && r.tsSkippedNames.length) line += '\n　　↳ ' + r.tsSkippedNames.join('、').slice(0, 90);
+        }
+        if (r.videoOnly > 0) {
+          line += '\n　🛡 已剔除 ' + r.videoOnly + ' 个非视频文件（' + L115.fmtSize(r.videoOnlySize) + '，防投毒规则）';
+          if (r.videoOnlyNames && r.videoOnlyNames.length) line += '\n　　↳ ' + r.videoOnlyNames.join('、').slice(0, 90);
+        }
+        okList.push(line);
+      } else {
+        log('error', '转存失败：' + failMsg, lk.share_code);
+        failList.push('❌ ' + lk.share_code + ' ' + friendlyErr(failMsg).slice(0, 80));
+      }
+      if (i < pending.length - 1) await new Promise(function (rr) { setTimeout(rr, 1500); });   /* 多链接间隔 1.5s */
+    }
+    if (okList.length) {
+      let msg = '✅ 已转存 ' + okList.length + ' 个分享 → 「待归档」\n\n' + okList.join('\n\n');
+      if (skipList.length) msg += '\n\n' + skipList.join('\n\n');
+      if (skipped && !forceIso) msg += '\n\n⏭️ 另有 ' + skipped + ' 个之前已转存，跳过';
+      if (failList.length) msg += '\n\n' + failList.join('\n\n');
+      if (msg.length > 3400) msg = msg.slice(0, 3400) + '\n…（内容过长已截断）';   /* 5 片 × 700 分片容量对齐 */
+      await reply(chatId, isGroup, msgId, msg);
+    } else if (skipList.length) {
+      let msg = skipList.join('\n\n') + '\n\n💡 想收原盘的话，重新发链接并在消息里带上「要ISO」';
+      if (skipped && !forceIso) msg += '\n\n⏭️ 另有 ' + skipped + ' 个之前已转存，跳过';
+      if (failList.length) msg += '\n\n' + failList.join('\n\n');
+      await reply(chatId, isGroup, msgId, msg);
+    } else if (failList.length && failList.every(function (f) { return /HTTP 40[35]/.test(f); })) {
+      await reply(chatId, isGroup, msgId, '❌ 转存失败：115 限流较久未解除（已自动重试 4 次）。稍后把链接再发一次即可，我会重新处理。');
+    } else {
+      await reply(chatId, isGroup, msgId, '❌ 转存失败：' + failList.join('\n').slice(0, 200));
+    }
+  });
+  await queue;
+}
+
+/* ---------------- 配置与状态 ---------------- */
+
+function mask(s) { s = String(s || ''); return s.length <= 6 ? s.replace(/.(?=.{2})/g, '*') : s.slice(0, 4) + '****' + s.slice(-4); }
+
+function status() {
+  return {
+    on: cfg.on,
+    appId: mask(cfg.appId),
+    botQq: cfg.botQq,
+    groups: cfg.groups.length,
+    connected: connected,
+    skipIso: cfg.skipIso,
+    skipTs: cfg.skipTs,
+    maxShareSize: cfg.maxShareSize,
+    videoOnlyGroups: cfg.videoOnlyGroups.length,
+    done: Object.keys(cfg.done).length,
+    log: cfg.log.slice(0, 30)
+  };
+}
+
+function setConfig(body) {
+  body = body || {};
+  if (body.appId != null) cfg.appId = String(body.appId).trim();
+  if (body.secret != null && body.secret) cfg.secret = String(body.secret).trim();
+  if (body.botQq != null) cfg.botQq = String(body.botQq).trim();
+  if (Array.isArray(body.groups)) cfg.groups = body.groups.map(String).filter(Boolean).slice(0, 50);
+  if (Array.isArray(body.videoOnlyGroups)) cfg.videoOnlyGroups = body.videoOnlyGroups.map(String).filter(Boolean).slice(0, 20);
+  if (body.skipIso != null) cfg.skipIso = body.skipIso === true;
+  if (body.skipTs != null) cfg.skipTs = body.skipTs === true;
+  if (body.maxShareSize != null) cfg.maxShareSize = Number(body.maxShareSize) || 0;   // 0 = 不限
+  if (body.on != null) cfg.on = body.on === true;
+  save();
+  if (cfg.on) {
+    retryDelay = 3000;
+    /* 先关旧连接再连，避免旧 ws 未断时出现双连接、消息重复处理 */
+    stopHeartbeat();
+    if (ws) { try { ws.close(); } catch (e) { /* */ } ws = null; connected = false; }
+    connect();
+  }
+  else { stopHeartbeat(); if (ws) { try { ws.close(); } catch (e) { /* */ } ws = null; connected = false; } }
+  return status();
+}
+
+function start() {
+  load();
+  if (cfg.on) connect();
+  setInterval(function () { flushNotify().catch(function () {}); }, 60000);   // 每分钟看一眼：有事件且距上次推送 ≥3 分钟就发
+  /* token 定期自刷新（2h 有效，30 分钟刷一次） */
+  setInterval(function () { if (cfg.on) fetchToken().catch(function () {}); }, 30 * 60000);
+}
+
+module.exports = { start: start, status: status, setConfig: setConfig, handleNotify: handleNotify, notifyTest: notifyTest };

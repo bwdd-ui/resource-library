@@ -1,0 +1,33 @@
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1344
+PlayResY: 768
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, BorderStyle
+Style: Sub,Noto Sans CJK SC,40,&H00FFFFFF,&H00101820,&H96000000,1,2.2,1,2,60,60,86,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:05.17,0:00:07.89,Sub,,0,0,0,,这套资源库机器人
+Dialogue: 0,0:00:08.01,0:00:12.65,Sub,,0,0,0,,只需监听 QQ 群内的 115 分享链接
+Dialogue: 0,0:00:12.77,0:00:16.94,Sub,,0,0,0,,资源自动转存至网盘指定目录
+Dialogue: 0,0:00:17.06,0:00:19.06,Sub,,0,0,0,,工作流程
+Dialogue: 0,0:00:19.18,0:00:24.06,Sub,,0,0,0,,系统监听群消息，识别 115 分享链接
+Dialogue: 0,0:00:24.18,0:00:28.46,Sub,,0,0,0,,解析分享码与提取码，自动调用转存接口
+Dialogue: 0,0:00:28.58,0:00:32.82,Sub,,0,0,0,,资源落库至指定目录「待归档」
+Dialogue: 0,0:00:32.94,0:00:35.16,Sub,,0,0,0,,自动质量管控
+Dialogue: 0,0:00:35.28,0:00:40.02,Sub,,0,0,0,,ISO 原盘镜像默认过滤，支持关键词豁免
+Dialogue: 0,0:00:40.14,0:00:44.44,Sub,,0,0,0,,非视频附件一律剔除，阻断恶意文件
+Dialogue: 0,0:00:44.56,0:00:47.79,Sub,,0,0,0,,过滤明细群内公示
+Dialogue: 0,0:00:47.91,0:00:50.30,Sub,,0,0,0,,离线容错机制
+Dialogue: 0,0:00:50.42,0:00:54.15,Sub,,0,0,0,,磁力任务失效，自动切换冗余候选
+Dialogue: 0,0:00:54.27,0:00:58.91,Sub,,0,0,0,,失败即时重试，超时六小时触发降级
+Dialogue: 0,0:00:59.03,0:01:03.17,Sub,,0,0,0,,循环换源，直至下载完成
+Dialogue: 0,0:01:03.29,0:01:05.65,Sub,,0,0,0,,状态实时推送
+Dialogue: 0,0:01:05.77,0:01:11.01,Sub,,0,0,0,,提交、完成、换源等事件实时推送至群聊
+Dialogue: 0,0:01:11.13,0:01:16.06,Sub,,0,0,0,,异常原因可读化反馈：链接失效、提取码错误
+Dialogue: 0,0:01:16.18,0:01:20.25,Sub,,0,0,0,,事件合并推送，避免刷屏
+Dialogue: 0,0:01:20.37,0:01:23.98,Sub,,0,0,0,,因此你只需完成最后的归档
+Dialogue: 0,0:01:24.10,0:01:28.93,Sub,,0,0,0,,检索、转存、下载，全流程自动化
+Dialogue: 0,0:01:29.05,0:01:33.03,Sub,,0,0,0,,资源库机器人，欢迎使用
