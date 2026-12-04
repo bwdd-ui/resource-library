@@ -451,6 +451,16 @@ function hasTitleInName(f) {
   return meaningful.length > 0;
 }
 
+/* 动漫识别（启发式）：关键词（动画/动漫/anime/剧场版）、日文假名（日漫原文）、话数标记（动漫用「话」而电视剧用「集」）。
+ * 动漫不参与年份校验（老番新番都收） */
+function isAnimeShare(title, files) {
+  const text = String(title || '') + ' ' + (files || []).slice(0, 20).map(function (f) { return String(f.name || ''); }).join(' ');
+  if (/动漫|動漫|动画|動畫|アニメ|anime|剧场版|劇場版|劇場アニメ/i.test(text)) return true;
+  if (/[\u3040-\u30ff]/.test(text)) return true;                 // 日文假名
+  if (/第\s*\d+\s*[话話]/.test(text)) return true;                  // 第N话
+  return false;
+}
+
 /* 从文本提取影视年份（1960-2049 合理域）：先剥分辨率/体积防误提（2160p 会命中 20\d{2}） */
 function yearsInText(s) {
   let t = String(s || '');
@@ -519,7 +529,7 @@ async function saveShare(url, pid) {
   /* 年份下限防护（分享级）：标题与文件名提取到的最大年份低于 minYear → 整跳（只收近年新作）。
    * 无任何年份信息的分享放行（不误杀；无名分享已被 noTitle 规则拦截） */
   const minYear = Number(url && typeof url === 'object' && url.minYear) || 0;
-  if (minYear > 0) {
+  if (minYear > 0 && !isAnimeShare(walk.title, walk.files)) {
     const ys = yearsInText(walk.title);
     walk.files.forEach(function (f) { ys.push.apply(ys, yearsInText(f.name)); });
     if (ys.length) {
@@ -1141,7 +1151,7 @@ module.exports = {
   setConfig: setConfig, setMonitor: setMonitor, setFolder: setFolder,
   setSiteToken: setSiteToken, unbind: unbind, status: status,
   tick: tick, watchTick: watchTick, watchRegister: watchRegister, dirList: dirList, addTask: addTask,
-  pickBest: pickBest, isIsoSeed: isIsoSeed, isIsoFile: isIsoFile, isVideoFile: isVideoFile, isTsFile: isTsFile, hasTitleInName: hasTitleInName, yearsInText: yearsInText, epKey: epKey,
+  pickBest: pickBest, isIsoSeed: isIsoSeed, isIsoFile: isIsoFile, isVideoFile: isVideoFile, isTsFile: isTsFile, hasTitleInName: hasTitleInName, yearsInText: yearsInText, isAnimeShare: isAnimeShare, epKey: epKey,
   siteExp: siteTokenExp, ensureSiteToken: ensureSiteToken,
   fetchLoginCaptcha: fetchLoginCaptcha, loginSite: loginSite,
   parseShareLinks: parseShareLinks, shareWalk: shareWalk, saveShare: saveShare, fmtSize: fmtSize,
