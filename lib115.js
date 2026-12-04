@@ -506,18 +506,20 @@ async function saveShare(url, pid) {
     voFiles = walk.files.filter(function (f) { return !isVideoFile(f); });
     if (voFiles.length) walk.files = walk.files.filter(isVideoFile);
   }
-  /* 无名文件防护（分享级）：剩余视频文件名全部不含影视名称 → 整个跳过（收到也无法归档）。
-   * 有任一文件带名字则全转（同一分享命名风格一致，避免剔出缺集） */
+  /* 无名文件防护（分享级）：视频文件名全部不含影视名称 → 整个跳过（收到也无法归档）。
+   * 判定只看视频文件——封面/说明等非视频文件不参与（否则一个带剧名的封面就会放行全无名剧集）。
+   * 有任一视频带名字则全转（同一分享命名风格一致，避免剔出缺集） */
   const skipNoTitle = !(url && typeof url === 'object' && url.skipNoTitle === false);
-  const namelessFiles = skipNoTitle ? walk.files.filter(function (f) { return !hasTitleInName(f); }) : [];
-  if (skipNoTitle && walk.files.length && namelessFiles.length === walk.files.length) {
+  const videoPool = walk.files.filter(isVideoFile);
+  const namelessVideos = skipNoTitle ? videoPool.filter(function (f) { return !hasTitleInName(f); }) : [];
+  if (skipNoTitle && videoPool.length && namelessVideos.length === videoPool.length) {
     return { title: walk.title, files: 0, size: 0, saved: 0, skipped: 0,
              skippedNames: [], tsSkipped: 0, tsSkippedSize: 0, tsSkippedNames: [],
              smallSkipped: 0, smallSkippedSize: 0, smallSkippedNames: [], minVidUsed: 0,
              videoOnly: 0, videoOnlySize: 0, videoOnlyNames: [],
-             noTitle: namelessFiles.length,
-             noTitleSize: namelessFiles.reduce(function (a, f) { return a + (f.size || 0); }, 0),
-             noTitleSample: namelessFiles.slice(0, 2).map(function (f) { return String(f.name).split('/').pop(); }) };
+             noTitle: namelessVideos.length,
+             noTitleSize: namelessVideos.reduce(function (a, f) { return a + (f.size || 0); }, 0),
+             noTitleSample: namelessVideos.slice(0, 2).map(function (f) { return String(f.name).split('/').pop(); }) };
   }
   const skippedSize = skipFiles.reduce(function (a, f) { return a + (f.size || 0); }, 0);
   const tsSize = tsFiles.reduce(function (a, f) { return a + (f.size || 0); }, 0);
