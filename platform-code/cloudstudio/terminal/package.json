@@ -1,0 +1,33 @@
+{
+  "name": "terminal",
+  "version": "0.0.1",
+  "description": "provide services for previews",
+  "main": "dist/app/index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "dev": "IDE_WORK_DIR=$(pwd) nodemon app/index.js"
+  },
+  "keywords": [
+    "terminal"
+  ],
+  "author": "branhuang",
+  "license": "ISC",
+  "dependencies": {
+    "cors": "^2.8.5",
+    "ejs": "^3.1.9",
+    "express": "^4.18.2",
+    "express-ws": "^5.0.2",
+    "http-proxy-middleware": "^2.0.6",
+    "js-yaml": "^4.1.0",
+    "node-pty": "^1.0.0",
+    "os": "^0.1.2",
+    "portscanner": "^2.2.0",
+    "@iarna/toml": "^2.2.5"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.17",
+    "@types/express-ws": "^3.0.1",
+    "@types/node": "^20.6.2",
+    "ts-node": "^10.9.1"
+  }
+}

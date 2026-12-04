@@ -1,0 +1,1 @@
+function e(e){return new Worker((window.__GATEWAY_BASE_PATH__||``)+`/assets/editor.worker-O-CH8JUO.js`,{name:e?.name})}export{e as default};

@@ -1,0 +1,1 @@
+import{i as e}from"./use-i18n-Bg8iRDge.js";var t=e(`chevron-right`,[[`path`,{d:`m9 18 6-6-6-6`,key:`mthhwq`}]]);export{t};

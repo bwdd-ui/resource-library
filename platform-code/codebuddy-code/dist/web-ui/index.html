@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh" class="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
+    <title>CodeBuddy Code Remote Control</title>
+    <link rel="icon" type="image/svg+xml" href="/logo.svg">
+    <!-- 初始使用深色顶栏；应用启动后会随当前主题同步更新。 -->
+    <meta name="theme-color" content="#1f1f1f">
+    <meta name="description" content="CodeBuddy Code - AI-powered coding assistant">
+    <!-- PWA / Standalone：隐藏浏览器导航栏 -->
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="mobile-web-app-capable" content="yes">
+    <link rel="apple-touch-icon" href="/pwa-icon.svg">
+    <style id="cb-boot-bg">html,body{background:#000;color-scheme:dark}</style>
+    <script>
+        // 防白屏：必须在 head 里跑。iframe 首帧是 about:blank（白），
+        // 文档一到就要带上主题底色；等 body / CSS 再设已经晚了。
+        // `theme` 由宿主 iframe URL 注入（独立 origin 无法共享宿主 localStorage）。
+        (function () {
+            try {
+                var theme = new URLSearchParams(window.location.search).get('theme');
+                var resolved = theme === 'light' ? 'light' : 'dark';
+                var bg = resolved === 'dark' ? '#000000' : '#ffffff';
+                document.documentElement.setAttribute('data-theme', resolved);
+                document.documentElement.style.colorScheme = resolved;
+                document.documentElement.style.backgroundColor = bg;
+                var boot = document.getElementById('cb-boot-bg');
+                if (boot) {
+                    boot.textContent = 'html,body{background:' + bg + ';color-scheme:' + resolved + '}';
+                }
+            } catch (e) {
+                /* ignore */
+            }
+        })();
+    </script>
+  <script type="module" crossorigin src="/assets/index-osoaH8Sz.js"></script>
+  <link rel="modulepreload" crossorigin href="/assets/rolldown-runtime-Dd_uD5pT.js">
+  <link rel="modulepreload" crossorigin href="/assets/markdown-lvTunj1u.js">
+  <link rel="modulepreload" crossorigin href="/assets/use-i18n-Bg8iRDge.js">
+  <link rel="modulepreload" crossorigin href="/assets/toast-store-Nj5mqCwe.js">
+  <link rel="modulepreload" crossorigin href="/assets/use-acp-BBZikrku.js">
+  <link rel="modulepreload" crossorigin href="/assets/theme-store-DVCPC_Ff.js">
+  <link rel="modulepreload" crossorigin href="/assets/vendor-Bdq1nFC8.js">
+  <link rel="modulepreload" crossorigin href="/assets/editor-store-DXYeUEsp.js">
+  <link rel="modulepreload" crossorigin href="/assets/arrow-up-right-DZJyUoQl.js">
+  <link rel="modulepreload" crossorigin href="/assets/arrow-up-D0xucJTF.js">
+  <link rel="modulepreload" crossorigin href="/assets/check-d6hZl_Qp.js">
+  <link rel="modulepreload" crossorigin href="/assets/chevron-right-VyiTHHLw.js">
+  <link rel="modulepreload" crossorigin href="/assets/circle-alert-ChmCI_X0.js">
+  <link rel="modulepreload" crossorigin href="/assets/common-CtzDwucW.js">
+  <link rel="modulepreload" crossorigin href="/assets/ModClientSlot-H9ibWSw7.js">
+  <link rel="modulepreload" crossorigin href="/assets/sidebar-store-dXwDeABk.js">
+  <link rel="modulepreload" crossorigin href="/assets/ChatUrlLink-BmwPIOXQ.js">
+  <link rel="modulepreload" crossorigin href="/assets/copy-C08Mx0Am.js">
+  <link rel="modulepreload" crossorigin href="/assets/corner-down-left-BVFeHtxH.js">
+  <link rel="modulepreload" crossorigin href="/assets/download-T-uStYwv.js">
+  <link rel="modulepreload" crossorigin href="/assets/folder-open-EQp-0AeK.js">
+  <link rel="modulepreload" crossorigin href="/assets/FileIcon-DIOBhC-p.js">
+  <link rel="modulepreload" crossorigin href="/assets/git-branch-BGbGIgcP.js">
+  <link rel="modulepreload" crossorigin href="/assets/worker-store-D_FLLJXf.js">
+  <link rel="modulepreload" crossorigin href="/assets/main-stage-store-B7sqSW6t.js">
+  <link rel="modulepreload" crossorigin href="/assets/agent-home-limits-BqKtzjfV.js">
+  <link rel="modulepreload" crossorigin href="/assets/mods-DUW7QVIs.js">
+  <link rel="stylesheet" crossorigin href="/assets/markdown-DEcVZfaU.css">
+  <link rel="stylesheet" crossorigin href="/assets/index-cQAwR5Y3.css">
+<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials"></head>
+<body class="bg-bg-primary text-text-primary overscroll-none">
+    <div id="root"></div>
+</body>
+</html>

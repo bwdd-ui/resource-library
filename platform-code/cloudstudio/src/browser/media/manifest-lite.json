@@ -1,0 +1,20 @@
+{
+	"name": "Cloud Studio Lite",
+	"short_name": "Cloud Studio Lite",
+	"start_url": "/",
+  "scope": "/",
+	"lang": "zh-CN",
+	"display": "standalone",
+	"icons": [
+		{
+			"src": "/code-lite-192.png",
+			"type": "image/png",
+			"sizes": "192x192"
+		},
+		{
+			"src": "/code-lite-512.png",
+			"type": "image/png",
+			"sizes": "512x512"
+		}
+	]
+}

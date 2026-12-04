@@ -1,0 +1,1 @@
+function e(e){let t=e.deltaMode===1?16:e.deltaMode===2?400:1,n=Math.max(-25,Math.min(25,e.deltaY*t));return Math.exp(-n*.006)}export{e as t};

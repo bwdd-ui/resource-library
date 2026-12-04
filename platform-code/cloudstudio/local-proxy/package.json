@@ -1,0 +1,22 @@
+{
+  "name": "proxy",
+  "version": "1.0.0",
+  "main": "index.js",
+  "bin": {
+    "api": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "shx chmod +x dist/*.js",
+    "dev": "node ./index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "description": "",
+  "dependencies": {
+    "express": "^5.1.0",
+    "express-ws": "^5.0.2",
+    "http-proxy": "^1.18.1"
+  }
+}

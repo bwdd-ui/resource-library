@@ -1,0 +1,1 @@
+function e(e){return new Worker((window.__GATEWAY_BASE_PATH__||``)+`/assets/json.worker-B4dEhy0e.js`,{name:e?.name})}export{e as default};

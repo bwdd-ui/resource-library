@@ -1,0 +1,1 @@
+function e(e){return new Worker((window.__GATEWAY_BASE_PATH__||``)+`/assets/css.worker-DFdt6_zu.js`,{name:e?.name})}export{e as default};

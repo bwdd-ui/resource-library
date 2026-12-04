@@ -1,0 +1,1 @@
+"use strict";exports.ids=["8556"],exports.modules={14567(s,e,t){t.d(e,{acpPromptToUserInputItems:()=>acpPromptToUserInputItems}),t(57827);var r=t(32133),p=t(79344);function acpPromptToUserInputItems(s){let e=r.m.promptToUserMessage(s);return p.g.parseMessagesFromPipeInput(JSON.stringify(e))}}};

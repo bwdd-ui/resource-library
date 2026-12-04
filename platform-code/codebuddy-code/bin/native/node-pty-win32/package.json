@@ -1,0 +1,9 @@
+{
+  "name": "@genie/node-pty-win32",
+  "version": "1.2.0-beta.14-cbc.1",
+  "description": "@lydell/node-pty 1.2.0-beta.14 Windows runtime with the ConPTY lifetime fix from native/node-pty/conpty.patch",
+  "license": "MIT",
+  "private": true,
+  "type": "commonjs",
+  "main": "lib/index.js"
+}
