@@ -63,6 +63,7 @@ function load() {
   cfg.tvDays = (cfg.tvDays === undefined) ? 90 : (Number(cfg.tvDays) || 0);            // 电视剧：上传/更新日期必须在最近N天内（默认90天，0=不限）
   cfg.maxShareSize = Number(cfg.maxShareSize) || 1099511627776;   // 单个分享总大小上限，字节（默认 1TB，0=不限）
   cfg.autoRename = cfg.autoRename !== false;  // 转存后自动规范化命名（片名.年份[.SxxExx]），供 symedia 刮削，默认开
+  cfg.stockDedup = cfg.stockDedup !== false;   // 存量去重：对比12月1日前115存量，已有集数跳过，默认开
   cfg.videoOnlyGroups = Array.isArray(cfg.videoOnlyGroups) ? cfg.videoOnlyGroups.map(String).slice(0, 20) : [];
   // videoOnlyGroups：启用「仅转存视频文件」防投毒规则的群 openid 列表（QQ 群 openid 为机器人维度固定值）
 }
@@ -577,7 +578,7 @@ async function onMessage(type, d) {
           log('warn', '115 限流，' + waits[t - 1] + 's 后自动重试（第 ' + t + '/' + waits.length + ' 次）', lk.share_code);
           await new Promise(function (rr) { setTimeout(rr, waits[t - 1] * 1000); });
         }
-        try { r = await L115.saveShare({ share_code: lk.share_code, receive_code: lk.receive_code, skipIso: !forceIso && cfg.skipIso, skipTs: cfg.skipTs, skipNoTitle: cfg.skipNoTitle, minVideoSize: cfg.minVideoSize, minYear: cfg.minYear, movieDays: cfg.movieDays, tvDays: cfg.tvDays, videoOnly: videoOnly, maxShareSize: maxShareSize, autoRename: cfg.autoRename }); break; }
+        try { r = await L115.saveShare({ share_code: lk.share_code, receive_code: lk.receive_code, skipIso: !forceIso && cfg.skipIso, skipTs: cfg.skipTs, skipNoTitle: cfg.skipNoTitle, minVideoSize: cfg.minVideoSize, minYear: cfg.minYear, movieDays: cfg.movieDays, tvDays: cfg.tvDays, videoOnly: videoOnly, maxShareSize: maxShareSize, autoRename: cfg.autoRename, stockDedup: cfg.stockDedup }); break; }
         catch (e) {
           failMsg = String(e.message);
           if (!/HTTP 40[35]/.test(failMsg)) break;   /* 非限流错误不再重试 */
@@ -599,7 +600,7 @@ async function onMessage(type, d) {
         let nl = '⏭️ ' + String(r.title || lk.share_code).slice(0, 55) + '\n　文件名未包含影视名称（' + r.noTitle + ' 个视频 · ' + L115.fmtSize(r.noTitleSize) + '），无法归档，已按规则跳过';
         if (r.noTitleSample && r.noTitleSample.length) nl += '\n　　↳ ' + r.noTitleSample.join('、').slice(0, 80);
         skipList.push(nl);
-      } else if (r && r.saved === 0 && (r.skipped > 0 || r.tsSkipped > 0 || r.videoOnly > 0 || r.yearSkipped > 0 || r.unfriendly > 0 || r.incomplete > 0)) {
+      } else if (r && r.saved === 0 && (r.skipped > 0 || r.tsSkipped > 0 || r.smallSkipped > 0 || r.videoOnly > 0 || r.yearSkipped > 0 || r.unfriendly > 0 || r.incomplete > 0 || r.stockDup > 0)) {
         /* 全部为 ISO 原盘 / TS 视频流 / 非视频文件：记 done 防重复处理，提示跳过（不记 fail） */
         cfg.done[lk.share_code] = Date.now();
         pruneDone();
@@ -612,6 +613,7 @@ async function onMessage(type, d) {
         if (r.yearSkipped > 0) parts.push((r.recencySkipped === r.yearSkipped ? (r.recencyIsTv ? '电视剧上传超' + (r.recencyTvDays || 90) + '天' : '电影上传超' + (r.recencyMovieDays || 365) + '天') : '旧年份视频') + ' ' + r.yearSkipped + ' 个 · ' + L115.fmtSize(r.yearSkippedSize) + (r.yearFound && r.yearFound.length ? '（检出 ' + r.yearFound.join('、') + '）' : ''));
         if (r.unfriendly > 0) parts.push('命名不规范 ' + r.unfriendly + ' 个 · ' + L115.fmtSize(r.unfriendlySize));
         if (r.incomplete > 0) parts.push('文件名信息不全 ' + r.incomplete + ' 个 · ' + L115.fmtSize(r.incompleteSize));
+        if (r.stockDup > 0) parts.push('存量已有 ' + r.stockDup + ' 个 · ' + L115.fmtSize(r.stockDupSize));
         const skipReason = '全部被过滤（' + parts.join('，') + '），已按规则跳过';
         log('info', '已全部跳过：' + skipReason, r.title || lk.share_code);
         skipList.push('⏭️ ' + String(r.title || lk.share_code).slice(0, 55) + '\n　' + skipReason);
@@ -657,6 +659,10 @@ async function onMessage(type, d) {
         if (r.incomplete > 0) {
           line += '\n　📛 已剔除 ' + r.incomplete + ' 个信息不全视频（' + L115.fmtSize(r.incompleteSize) + '，缺片名/年份/集季）';
           if (r.incompleteSample && r.incompleteSample.length) line += '\n　　↳ ' + r.incompleteSample.join('、').slice(0, 90);
+        }
+        if (r.stockDup > 0) {
+          line += '\n　♻️ 已剔除 ' + r.stockDup + ' 个存量已有的集数（' + L115.fmtSize(r.stockDupSize) + '，12月1日前已入库）';
+          if (r.stockDupSample && r.stockDupSample.length) line += '\n　　↳ ' + r.stockDupSample.join('、').slice(0, 90);
         }
         okList.push(line);
       } else {
@@ -707,6 +713,7 @@ function status() {
     movieDays: cfg.movieDays,
     tvDays: cfg.tvDays,
     autoRename: cfg.autoRename,
+    stockDedup: cfg.stockDedup,
     maxShareSize: cfg.maxShareSize,
     videoOnlyGroups: cfg.videoOnlyGroups.length,
     done: Object.keys(cfg.done).length,
@@ -729,6 +736,7 @@ function setConfig(body) {
   if (body.movieDays != null) cfg.movieDays = Number(body.movieDays) || 0;   // 电影上传日期窗口天数，0=不限
   if (body.tvDays != null) cfg.tvDays = Number(body.tvDays) || 0;            // 电视剧上传/更新日期窗口天数，0=不限
   if (body.autoRename != null) cfg.autoRename = body.autoRename === true;    // 转存后自动规范化命名
+  if (body.stockDedup != null) cfg.stockDedup = body.stockDedup === true;     // 存量去重开关
   if (body.maxShareSize != null) cfg.maxShareSize = Number(body.maxShareSize) || 0;   // 0 = 不限
   if (body.on != null) cfg.on = body.on === true;
   save();

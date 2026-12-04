@@ -36,6 +36,53 @@ let cfg = null;
 let timer = null;
 let running = false;
 
+/* ---------------- 存量资源去重指纹库 ----------------
+ * 来源：12月1日前 115 存量目录树（40.7万视频文件），按「片名|年份|SxxExx」建指纹。
+ * 转存时逐文件比对：命中的集数跳过（库里已有），未命中的新集数放行。
+ * 懒加载：首次调用时才读盘，避免启动开销。 */
+const STOCK_FILE = path.join(DATA_DIR, 'stock-fingerprints.json');
+let stockSet = null;
+function loadStock() {
+  if (stockSet) return stockSet;
+  try {
+    const arr = JSON.parse(fs.readFileSync(STOCK_FILE, 'utf8'));
+    stockSet = new Set(arr);
+    log('info', '存量去重指纹库已加载：' + stockSet.size + ' 条', '');
+  } catch (e) { stockSet = new Set(); log('warn', '存量指纹库加载失败（去重关闭）：' + e.message, ''); }
+  return stockSet;
+}
+/* 罗马数字归一化：Unicode 罗马数字 Ⅰ-Ⅻ → 小写字母（Ⅱ→ii），
+ * 解决库里「斗罗大陆ⅱ」与文件名「斗罗大陆II」匹配不上的问题。 */
+function normalizeRoman(s) {
+  const map = { 'Ⅰ': 'i', 'Ⅱ': 'ii', 'Ⅲ': 'iii', 'Ⅳ': 'iv', 'Ⅴ': 'v', 'Ⅵ': 'vi',
+                'Ⅶ': 'vii', 'Ⅷ': 'viii', 'Ⅸ': 'ix', 'Ⅹ': 'x', 'Ⅺ': 'xi', 'Ⅻ': 'xii',
+                'ⅰ': 'i', 'ⅱ': 'ii', 'ⅲ': 'iii', 'ⅳ': 'iv', 'ⅴ': 'v', 'ⅵ': 'vi',
+                'ⅶ': 'vii', 'ⅷ': 'viii', 'ⅸ': 'ix', 'ⅹ': 'x', 'ⅺ': 'xi', 'ⅻ': 'xii' };
+  return String(s || '').replace(/[Ⅰ-Ⅻⅰ-ⅻ]/g, function (c) { return map[c] || c; });
+}
+/* 与 Python 提取脚本一致的指纹生成：片名|年份|SxxExx（电影为 MOVIE） */
+function stockFingerprint(name) {
+  let base = String(name || '').split('/').pop().trim();
+  base = base.replace(/\.[a-z0-9]{2,4}$/i, '');
+  const ym = base.match(/\b(19[6-9]\d|20[0-4]\d)\b/);
+  if (!ym) return null;
+  const year = ym[1];
+  let se = 'MOVIE';
+  const m = base.match(/\bS(\d{1,2})\s*E(\d{1,3})\b/i);
+  if (m) se = 'S' + String(parseInt(m[1], 10)).padStart(2, '0') + 'E' + String(parseInt(m[2], 10)).padStart(3, '0');
+  else {
+    const m2 = base.match(/第\s*(\d{1,3})\s*集/);
+    if (m2) se = 'E' + String(parseInt(m2[1], 10)).padStart(3, '0');
+  }
+  let title = base.slice(0, ym.index);
+  title = title.replace(/\{tmdb-\d+\}/gi, '');
+  title = title.replace(/[\s._\-—·,，:：;；!！?？'"《》\[\]【】()（）{}]+/g, '');
+  title = title.toLowerCase();
+  title = normalizeRoman(title);   // 罗马数字归一化：ⅱ→ii，避免库里「ⅱ」与文件名「II」不匹配
+  if (!title) return null;
+  return title + '|' + year + '|' + se;
+}
+
 /* ---------------- 存取 ---------------- */
 
 function load() {
@@ -500,11 +547,16 @@ function isScraperFriendly(f) {
 
 /* 动漫识别（启发式）：关键词（动画/动漫/anime/剧场版）、日文假名（日漫原文）、话数标记（动漫用「话」而电视剧用「集」）。
  * 注意：这里把剧场版也归为动漫，但是否豁免年份由 isAnimeMovie 单独决定。 */
+/* 国产动画 IP 关键词库：国漫多为中文名、无日文假名、用 SxxExx 而非「第N话」，
+ * 旧规则识别不出会被当真人剧按内容年份剔除。这里列常见国漫专名（尽量用独特专名，
+ * 避免「三国/西游」这类真人剧也用的通用词导致误判）。命中 → 视为动漫剧集。 */
+const CN_ANIME_IP = /斗罗大陆|绝世唐门|斗破苍穹|完美世界|遮天|凡人修仙传|一人之下|狐妖小红娘|画江湖|秦时明月|天行九歌|熊出没|喜羊羊|猪猪侠|哪吒|大圣归来|大鱼海棠|白蛇缘起|长安三万里|深海|疯狂元素城|灵笼|刺客伍六七|非人哉|罗小黑|十万个冷笑话|尸兄|我叫白小飞|镇魂街|少年歌行|少年白马醉春风|吞噬星空|莽荒纪|雪鹰领主|飞剑问道|武动乾坤|大主宰|元尊|万族之劫|圣墟|光明纪元|超神学院|雄兵连|纳米核心|雏蜂|偃师|少年锦衣卫|猫妖的诱惑|通灵妃|萌妻食神|奶爸的教室|全职高手|魔道祖师|天官赐福|山河令动画|时光代理人|中国奇谭|小妖怪的夏天|三体动画|黑甲|雄狮少年|因子的世界|我们的冬奥|烈阳天道|最强蜗牛|小鲤鱼历险记|虹猫蓝兔|蓝猫淘气|秦时|天宝伏妖录/i;
 function isAnimeShare(title, files) {
   const text = String(title || '') + ' ' + (files || []).slice(0, 20).map(function (f) { return String(f.name || ''); }).join(' ');
   if (/动漫|動漫|动画|動畫|アニメ|anime|剧场版|劇場版|劇場アニメ/i.test(text)) return true;
   if (/[\u3040-\u30ff]/.test(text)) return true;                 // 日文假名
   if (/第\s*\d+\s*[话話]/.test(text)) return true;                  // 第N话
+  if (CN_ANIME_IP.test(text)) return true;                       // 国产动画 IP
   return false;
 }
 
@@ -739,6 +791,25 @@ async function saveShare(url, pid) {
       walk.files = walk.files.filter(function (f) { return !drop[f.id]; });
     }
   }
+  /* 存量资源去重（文件级）：对比 12月1日前的 115 存量指纹库，库里已有这一集 → 剔除；
+   * 新集数（指纹未命中）放行。与其他规则同为「且」关系。 */
+  const skipStockDup = !(url && typeof url === 'object' && url.stockDedup === false);
+  let stockDupFiles = [];
+  if (skipStockDup) {
+    const stock = loadStock();
+    if (stock && stock.size) {
+      stockDupFiles = walk.files.filter(function (f) {
+        if (!isVideoFile(f)) return false;
+        const fp = stockFingerprint(f.name);
+        return fp && stock.has(fp);
+      });
+      if (stockDupFiles.length) {
+        const drop = {};
+        stockDupFiles.forEach(function (f) { drop[f.id] = 1; });
+        walk.files = walk.files.filter(function (f) { return !drop[f.id]; });
+      }
+    }
+  }
   /* 无名文件防护（文件级剔除）：视频文件名不含影视名称（如「24(1).mkv」「E35.mp4」）→ 剔除，
    * 有名字的照常转存。与其他规则同为「且」关系：每条各剔各的，剩下的同时满足全部条件。
    * 判定只看视频文件——封面/说明等非视频文件不参与。全无名时 walk.files 变空，交末尾统一跳过。 */
@@ -783,6 +854,7 @@ async function saveShare(url, pid) {
   const voSize = voFiles.reduce(function (a, f) { return a + (f.size || 0); }, 0);
   const ret = {
     title: walk.title,
+    saved: 0,                 // 初始化：所有提前返回（全部被过滤）都为 0，避免 undefined 被误判为"转存成功"
     files: walk.files.length,
     size: walk.files.reduce(function (a, f) { return a + (f.size || 0); }, 0),
     saved: 0,
@@ -809,6 +881,9 @@ async function saveShare(url, pid) {
     recencyIsTv: isTVSeries(walk.title, walk.files),
     recencyMovieDays: recency.movieDays,
     recencyTvDays: recency.tvDays,
+    stockDup: stockDupFiles.length,
+    stockDupSize: stockDupFiles.reduce(function (a, f) { return a + (f.size || 0); }, 0),
+    stockDupSample: stockDupFiles.slice(0, 3).map(function (f) { return String(f.name).split('/').pop(); }),
     noTitle: noTitleFiles.length,
     noTitleSize: noTitleFiles.reduce(function (a, f) { return a + (f.size || 0); }, 0),
     noTitleSample: noTitleFiles.slice(0, 2).map(function (f) { return String(f.name).split('/').pop(); }),
