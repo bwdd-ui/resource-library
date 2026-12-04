@@ -451,6 +451,16 @@ function hasTitleInName(f) {
   return meaningful.length > 0;
 }
 
+/* 从文本提取影视年份（1960-2049 合理域）：先剥分辨率/体积防误提（2160p 会命中 20\d{2}） */
+function yearsInText(s) {
+  let t = String(s || '');
+  t = t.replace(/\b(2160|1080|720|480|360)p\b/gi, ' ');
+  t = t.replace(/\b\d+(\.\d+)?\s*(gb|mb|kb|tb)\b/gi, ' ');
+  t = t.replace(/\b\d{3,4}x\d{3,4}\b/gi, ' ');            // 分辨率矩阵 1920x1080
+  const m = t.match(/\b(19[6-9]\d|20[0-4]\d)\b/g);         // 1960-2049
+  return m ? m.map(Number) : [];
+}
+
 /* 转存分享到目录 pid（默认当前绑定的目标目录），返回 {title, files, size, saved, skipped, skippedSize, skippedNames}
  * url 可传链接文本，或直接传 {share_code, receive_code, skipIso, skipTs, videoOnly, maxShareSize} 对象（多链接逐条调用用）
  * skipIso=false 显式关闭原盘过滤（「要ISO」豁免）；skipTs=false 关闭 TS 过滤；缺省剔除 ISO/BDMV 与 .ts 后转存剩余 */
@@ -505,6 +515,23 @@ async function saveShare(url, pid) {
   if (url && typeof url === 'object' && url.videoOnly === true) {
     voFiles = walk.files.filter(function (f) { return !isVideoFile(f); });
     if (voFiles.length) walk.files = walk.files.filter(isVideoFile);
+  }
+  /* 年份下限防护（分享级）：标题与文件名提取到的最大年份低于 minYear → 整跳（只收近年新作）。
+   * 无任何年份信息的分享放行（不误杀；无名分享已被 noTitle 规则拦截） */
+  const minYear = Number(url && typeof url === 'object' && url.minYear) || 0;
+  if (minYear > 0) {
+    const ys = yearsInText(walk.title);
+    walk.files.forEach(function (f) { ys.push.apply(ys, yearsInText(f.name)); });
+    if (ys.length) {
+      const maxYear = Math.max.apply(null, ys);
+      if (maxYear < minYear) {
+        return { title: walk.title, files: 0, size: 0, saved: 0, skipped: 0,
+                 skippedNames: [], tsSkipped: 0, tsSkippedSize: 0, tsSkippedNames: [],
+                 smallSkipped: 0, smallSkippedSize: 0, smallSkippedNames: [], minVidUsed: 0,
+                 videoOnly: 0, videoOnlySize: 0, videoOnlyNames: [],
+                 yearTooOld: maxYear, minYearUsed: minYear };
+      }
+    }
   }
   /* 无名文件防护（分享级）：视频文件名全部不含影视名称 → 整个跳过（收到也无法归档）。
    * 判定只看视频文件——封面/说明等非视频文件不参与（否则一个带剧名的封面就会放行全无名剧集）。
@@ -1114,7 +1141,7 @@ module.exports = {
   setConfig: setConfig, setMonitor: setMonitor, setFolder: setFolder,
   setSiteToken: setSiteToken, unbind: unbind, status: status,
   tick: tick, watchTick: watchTick, watchRegister: watchRegister, dirList: dirList, addTask: addTask,
-  pickBest: pickBest, isIsoSeed: isIsoSeed, isIsoFile: isIsoFile, isVideoFile: isVideoFile, isTsFile: isTsFile, hasTitleInName: hasTitleInName, epKey: epKey,
+  pickBest: pickBest, isIsoSeed: isIsoSeed, isIsoFile: isIsoFile, isVideoFile: isVideoFile, isTsFile: isTsFile, hasTitleInName: hasTitleInName, yearsInText: yearsInText, epKey: epKey,
   siteExp: siteTokenExp, ensureSiteToken: ensureSiteToken,
   fetchLoginCaptcha: fetchLoginCaptcha, loginSite: loginSite,
   parseShareLinks: parseShareLinks, shareWalk: shareWalk, saveShare: saveShare, fmtSize: fmtSize,
