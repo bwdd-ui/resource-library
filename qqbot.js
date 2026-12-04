@@ -57,6 +57,7 @@ function load() {
   cfg.skipIso = cfg.skipIso !== false;         // 转存时剔除 ISO 原盘（默认开，false 关闭）
   cfg.skipTs = cfg.skipTs !== false;           // 转存时剔除 .ts 视频流文件（默认开，false 关闭）
   cfg.skipNoTitle = cfg.skipNoTitle !== false; // 文件名全部不含影视名称的分享整体跳过（默认开，false 关闭）
+  cfg.minVideoSize = (cfg.minVideoSize === undefined) ? 524288000 : (Number(cfg.minVideoSize) || 0);   // 视频文件体积下限，字节（默认 500MB，0=不限）
   cfg.maxShareSize = Number(cfg.maxShareSize) || 1099511627776;   // 单个分享总大小上限，字节（默认 1TB，0=不限）
   cfg.videoOnlyGroups = Array.isArray(cfg.videoOnlyGroups) ? cfg.videoOnlyGroups.map(String).slice(0, 20) : [];
   // videoOnlyGroups：启用「仅转存视频文件」防投毒规则的群 openid 列表（QQ 群 openid 为机器人维度固定值）
@@ -485,7 +486,7 @@ async function onMessage(type, d) {
           log('warn', '115 限流，' + waits[t - 1] + 's 后自动重试（第 ' + t + '/' + waits.length + ' 次）', lk.share_code);
           await new Promise(function (rr) { setTimeout(rr, waits[t - 1] * 1000); });
         }
-        try { r = await L115.saveShare({ share_code: lk.share_code, receive_code: lk.receive_code, skipIso: !forceIso && cfg.skipIso, skipTs: cfg.skipTs, skipNoTitle: cfg.skipNoTitle, videoOnly: videoOnly, maxShareSize: maxShareSize }); break; }
+        try { r = await L115.saveShare({ share_code: lk.share_code, receive_code: lk.receive_code, skipIso: !forceIso && cfg.skipIso, skipTs: cfg.skipTs, skipNoTitle: cfg.skipNoTitle, minVideoSize: cfg.minVideoSize, videoOnly: videoOnly, maxShareSize: maxShareSize }); break; }
         catch (e) {
           failMsg = String(e.message);
           if (!/HTTP 40[35]/.test(failMsg)) break;   /* 非限流错误不再重试 */
@@ -515,6 +516,7 @@ async function onMessage(type, d) {
         const parts = [];
         if (r.skipped > 0) parts.push('ISO 原盘 ' + r.skipped + ' 个 · ' + L115.fmtSize(r.skippedSize));
         if (r.tsSkipped > 0) parts.push('TS 视频 ' + r.tsSkipped + ' 个 · ' + L115.fmtSize(r.tsSkippedSize));
+        if (r.smallSkipped > 0) parts.push('小体积视频 ' + r.smallSkipped + ' 个 · ' + L115.fmtSize(r.smallSkippedSize));
         if (r.videoOnly > 0) parts.push('非视频 ' + r.videoOnly + ' 个 · ' + L115.fmtSize(r.videoOnlySize));
         const skipReason = '全部被过滤（' + parts.join('，') + '），已按规则跳过';
         log('info', '已全部跳过：' + skipReason, r.title || lk.share_code);
@@ -534,6 +536,10 @@ async function onMessage(type, d) {
         if (r.tsSkipped > 0) {
           line += '\n　✂️ 已剔除 ' + r.tsSkipped + ' 个 TS 视频文件（' + L115.fmtSize(r.tsSkippedSize) + '）';
           if (r.tsSkippedNames && r.tsSkippedNames.length) line += '\n　　↳ ' + r.tsSkippedNames.join('、').slice(0, 90);
+        }
+        if (r.smallSkipped > 0) {
+          line += '\n　📉 已剔除 ' + r.smallSkipped + ' 个小体积视频（' + L115.fmtSize(r.smallSkippedSize) + '，单文件 < ' + L115.fmtSize(r.minVidUsed) + '）';
+          if (r.smallSkippedNames && r.smallSkippedNames.length) line += '\n　　↳ ' + r.smallSkippedNames.join('、').slice(0, 90);
         }
         if (r.videoOnly > 0) {
           line += '\n　🛡 已剔除 ' + r.videoOnly + ' 个非视频文件（' + L115.fmtSize(r.videoOnlySize) + '，防投毒规则）';
@@ -583,6 +589,7 @@ function status() {
     skipIso: cfg.skipIso,
     skipTs: cfg.skipTs,
     skipNoTitle: cfg.skipNoTitle,
+    minVideoSize: cfg.minVideoSize,
     maxShareSize: cfg.maxShareSize,
     videoOnlyGroups: cfg.videoOnlyGroups.length,
     done: Object.keys(cfg.done).length,
@@ -600,6 +607,7 @@ function setConfig(body) {
   if (body.skipIso != null) cfg.skipIso = body.skipIso === true;
   if (body.skipTs != null) cfg.skipTs = body.skipTs === true;
   if (body.skipNoTitle != null) cfg.skipNoTitle = body.skipNoTitle === true;
+  if (body.minVideoSize != null) cfg.minVideoSize = Number(body.minVideoSize) || 0;   // 0 = 不限
   if (body.maxShareSize != null) cfg.maxShareSize = Number(body.maxShareSize) || 0;   // 0 = 不限
   if (body.on != null) cfg.on = body.on === true;
   save();

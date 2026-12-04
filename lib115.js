@@ -474,6 +474,7 @@ async function saveShare(url, pid) {
   if (sizeLimit > 0 && totalSize > sizeLimit) {
     return { title: walk.title, files: 0, size: 0, saved: 0, skipped: 0,
              skippedNames: [], tsSkipped: 0, tsSkippedSize: 0, tsSkippedNames: [],
+             smallSkipped: 0, smallSkippedSize: 0, smallSkippedNames: [], minVidUsed: 0,
              videoOnly: 0, videoOnlySize: 0, videoOnlyNames: [],
              oversize: totalSize, limitUsed: sizeLimit };
   }
@@ -489,6 +490,17 @@ async function saveShare(url, pid) {
     tsFiles = walk.files.filter(isTsFile);
     if (tsFiles.length) walk.files = walk.files.filter(function (f) { return !isTsFile(f); });
   }
+  /* 小体积视频防护：视频文件低于 minVideoSize（字节，0=不限）直接剔除（样片/花絮/低价值短片） */
+  const minVid = Number(url && typeof url === 'object' && url.minVideoSize) || 0;
+  let smallFiles = [];
+  if (minVid > 0) {
+    smallFiles = walk.files.filter(function (f) { return (f.size || 0) < minVid && isVideoFile(f); });
+    if (smallFiles.length) {
+      const drop = {};
+      smallFiles.forEach(function (f) { drop[f.id] = 1; });
+      walk.files = walk.files.filter(function (f) { return !drop[f.id]; });
+    }
+  }
   let voFiles = [];
   if (url && typeof url === 'object' && url.videoOnly === true) {
     voFiles = walk.files.filter(function (f) { return !isVideoFile(f); });
@@ -501,6 +513,7 @@ async function saveShare(url, pid) {
   if (skipNoTitle && walk.files.length && namelessFiles.length === walk.files.length) {
     return { title: walk.title, files: 0, size: 0, saved: 0, skipped: 0,
              skippedNames: [], tsSkipped: 0, tsSkippedSize: 0, tsSkippedNames: [],
+             smallSkipped: 0, smallSkippedSize: 0, smallSkippedNames: [], minVidUsed: 0,
              videoOnly: 0, videoOnlySize: 0, videoOnlyNames: [],
              noTitle: namelessFiles.length,
              noTitleSize: namelessFiles.reduce(function (a, f) { return a + (f.size || 0); }, 0),
@@ -508,6 +521,7 @@ async function saveShare(url, pid) {
   }
   const skippedSize = skipFiles.reduce(function (a, f) { return a + (f.size || 0); }, 0);
   const tsSize = tsFiles.reduce(function (a, f) { return a + (f.size || 0); }, 0);
+  const smallSize = smallFiles.reduce(function (a, f) { return a + (f.size || 0); }, 0);
   const voSize = voFiles.reduce(function (a, f) { return a + (f.size || 0); }, 0);
   const ret = {
     title: walk.title,
@@ -520,6 +534,10 @@ async function saveShare(url, pid) {
     tsSkipped: tsFiles.length,
     tsSkippedSize: tsSize,
     tsSkippedNames: tsFiles.slice(0, 3).map(function (f) { return String(f.name).split('/').pop(); }),
+    smallSkipped: smallFiles.length,
+    smallSkippedSize: smallSize,
+    smallSkippedNames: smallFiles.slice(0, 3).map(function (f) { return String(f.name).split('/').pop(); }),
+    minVidUsed: minVid,
     videoOnly: voFiles.length,
     videoOnlySize: voSize,
     videoOnlyNames: voFiles.slice(0, 3).map(function (f) { return String(f.name).split('/').pop(); })
