@@ -435,6 +435,22 @@ function isTsFile(f) {
   return /\.ts$/i.test(p);
 }
 
+/* 文件名是否包含可识别的影视名称：剥掉季集/分辨率/编码等技术标记后，
+ * 剩余分词中须有 ≥2 连续字母或 ≥2 连续汉字。全无名（如「2022 - S03E02 - 第2集」）无法归档 */
+function hasTitleInName(f) {
+  let n = String(f && f.name || '').replace(/\.[a-z0-9]{2,4}$/i, '');
+  n = n.replace(/S\d{1,2}E\d{1,3}/gi, ' ');
+  n = n.replace(/第\s*\d+\s*[集话期季部]/g, ' ');
+  n = n.replace(/\b(2160|1080|720|480|360)p\b/gi, ' ');
+  n = n.replace(/\b(4k|8k|hdr10?\+?|dovi|dv|sdr|10bit|hevc|h26[45]|x26[45]|avc|aac|flac|dts|truehd|atmos|ddp?5?\.?[01]?|ac3|web[-.]?dl|webrip|blu[-.]?ray|remux|hdtv|uhd|nf|dsnp|amzn|flux|blacktv|quickio|dreamhd|bluebird|hdsky|ttg|cee)\b/gi, ' ');
+  n = n.replace(/\b(20\d{2}|19\d{2})\b/g, ' ');          // 年份不算名字
+  n = n.replace(/\b\d+(\.\d+)?\s*(gb|mb|kb|tb)\b/gi, ' '); // 体积不算名字
+  n = n.replace(/杜比|全景声|国英双语|国语|粤语|中英|简繁|双语|特效字幕|简体|繁体|中字|字幕|高码|源码|60帧|30帧|帧率|版本|更新|合集|全集|全\d+集|第[一二三四五六七八九十]+季|修复|DIY|TV版|公映/gi, ' ');
+  const tokens = n.split(/[\s._\-—·,，:：;；!！?？【】\[\]（）()「」《》"'“”·]+/).filter(Boolean);
+  const meaningful = tokens.filter(function (t) { return /[a-zA-Z]{2,}/.test(t) || /[\u4e00-\u9fa5]{2,}/.test(t); });
+  return meaningful.length > 0;
+}
+
 /* 转存分享到目录 pid（默认当前绑定的目标目录），返回 {title, files, size, saved, skipped, skippedSize, skippedNames}
  * url 可传链接文本，或直接传 {share_code, receive_code, skipIso, skipTs, videoOnly, maxShareSize} 对象（多链接逐条调用用）
  * skipIso=false 显式关闭原盘过滤（「要ISO」豁免）；skipTs=false 关闭 TS 过滤；缺省剔除 ISO/BDMV 与 .ts 后转存剩余 */
@@ -477,6 +493,18 @@ async function saveShare(url, pid) {
   if (url && typeof url === 'object' && url.videoOnly === true) {
     voFiles = walk.files.filter(function (f) { return !isVideoFile(f); });
     if (voFiles.length) walk.files = walk.files.filter(isVideoFile);
+  }
+  /* 无名文件防护（分享级）：剩余视频文件名全部不含影视名称 → 整个跳过（收到也无法归档）。
+   * 有任一文件带名字则全转（同一分享命名风格一致，避免剔出缺集） */
+  const skipNoTitle = !(url && typeof url === 'object' && url.skipNoTitle === false);
+  const namelessFiles = skipNoTitle ? walk.files.filter(function (f) { return !hasTitleInName(f); }) : [];
+  if (skipNoTitle && walk.files.length && namelessFiles.length === walk.files.length) {
+    return { title: walk.title, files: 0, size: 0, saved: 0, skipped: 0,
+             skippedNames: [], tsSkipped: 0, tsSkippedSize: 0, tsSkippedNames: [],
+             videoOnly: 0, videoOnlySize: 0, videoOnlyNames: [],
+             noTitle: namelessFiles.length,
+             noTitleSize: namelessFiles.reduce(function (a, f) { return a + (f.size || 0); }, 0),
+             noTitleSample: namelessFiles.slice(0, 2).map(function (f) { return String(f.name).split('/').pop(); }) };
   }
   const skippedSize = skipFiles.reduce(function (a, f) { return a + (f.size || 0); }, 0);
   const tsSize = tsFiles.reduce(function (a, f) { return a + (f.size || 0); }, 0);
@@ -1066,7 +1094,7 @@ module.exports = {
   setConfig: setConfig, setMonitor: setMonitor, setFolder: setFolder,
   setSiteToken: setSiteToken, unbind: unbind, status: status,
   tick: tick, watchTick: watchTick, watchRegister: watchRegister, dirList: dirList, addTask: addTask,
-  pickBest: pickBest, isIsoSeed: isIsoSeed, isIsoFile: isIsoFile, isVideoFile: isVideoFile, isTsFile: isTsFile, epKey: epKey,
+  pickBest: pickBest, isIsoSeed: isIsoSeed, isIsoFile: isIsoFile, isVideoFile: isVideoFile, isTsFile: isTsFile, hasTitleInName: hasTitleInName, epKey: epKey,
   siteExp: siteTokenExp, ensureSiteToken: ensureSiteToken,
   fetchLoginCaptcha: fetchLoginCaptcha, loginSite: loginSite,
   parseShareLinks: parseShareLinks, shareWalk: shareWalk, saveShare: saveShare, fmtSize: fmtSize,
