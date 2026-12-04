@@ -500,12 +500,6 @@ async function onMessage(type, d) {
         save();
         log('info', '分享总大小超限，已跳过（' + L115.fmtSize(r.oversize) + ' > 上限 ' + L115.fmtSize(r.limitUsed) + '）', r.title || lk.share_code);
         skipList.push('⛔ ' + String(r.title || lk.share_code).slice(0, 55) + '\n　分享总大小 ' + L115.fmtSize(r.oversize) + ' 超过上限 ' + L115.fmtSize(r.limitUsed) + '，已按规则跳过');
-      } else if (r && r.saved === 0 && r.yearTooOld > 0) {
-        cfg.done[lk.share_code] = Date.now();
-        pruneDone();
-        save();
-        log('info', '年份 ' + r.yearTooOld + ' 低于下限 ' + r.minYearUsed + '，已跳过', r.title || lk.share_code);
-        skipList.push('⏭️ ' + String(r.title || lk.share_code).slice(0, 55) + '\n　年份 ' + r.yearTooOld + ' 早于下限 ' + r.minYearUsed + '（只收 ' + r.minYearUsed + ' 年及以后），已按规则跳过');
       } else if (r && r.saved === 0 && r.noTitle > 0) {
         /* 全部文件名不含影视名称：记 done，群内公示跳过 */
         cfg.done[lk.share_code] = Date.now();
@@ -515,7 +509,7 @@ async function onMessage(type, d) {
         let nl = '⏭️ ' + String(r.title || lk.share_code).slice(0, 55) + '\n　文件名未包含影视名称（' + r.noTitle + ' 个视频 · ' + L115.fmtSize(r.noTitleSize) + '），无法归档，已按规则跳过';
         if (r.noTitleSample && r.noTitleSample.length) nl += '\n　　↳ ' + r.noTitleSample.join('、').slice(0, 80);
         skipList.push(nl);
-      } else if (r && r.saved === 0 && (r.skipped > 0 || r.tsSkipped > 0 || r.videoOnly > 0)) {
+      } else if (r && r.saved === 0 && (r.skipped > 0 || r.tsSkipped > 0 || r.videoOnly > 0 || r.yearSkipped > 0)) {
         /* 全部为 ISO 原盘 / TS 视频流 / 非视频文件：记 done 防重复处理，提示跳过（不记 fail） */
         cfg.done[lk.share_code] = Date.now();
         pruneDone();
@@ -525,6 +519,7 @@ async function onMessage(type, d) {
         if (r.tsSkipped > 0) parts.push('TS 视频 ' + r.tsSkipped + ' 个 · ' + L115.fmtSize(r.tsSkippedSize));
         if (r.smallSkipped > 0) parts.push('小体积视频 ' + r.smallSkipped + ' 个 · ' + L115.fmtSize(r.smallSkippedSize));
         if (r.videoOnly > 0) parts.push('非视频 ' + r.videoOnly + ' 个 · ' + L115.fmtSize(r.videoOnlySize));
+        if (r.yearSkipped > 0) parts.push('旧年份视频 ' + r.yearSkipped + ' 个 · ' + L115.fmtSize(r.yearSkippedSize) + (r.yearFound && r.yearFound.length ? '（检出 ' + r.yearFound.join('、') + '）' : ''));
         const skipReason = '全部被过滤（' + parts.join('，') + '），已按规则跳过';
         log('info', '已全部跳过：' + skipReason, r.title || lk.share_code);
         skipList.push('⏭️ ' + String(r.title || lk.share_code).slice(0, 55) + '\n　' + skipReason);
@@ -551,6 +546,14 @@ async function onMessage(type, d) {
         if (r.videoOnly > 0) {
           line += '\n　🛡 已剔除 ' + r.videoOnly + ' 个非视频文件（' + L115.fmtSize(r.videoOnlySize) + '，防投毒规则）';
           if (r.videoOnlyNames && r.videoOnlyNames.length) line += '\n　　↳ ' + r.videoOnlyNames.join('、').slice(0, 90);
+        }
+        if (r.yearSkipped > 0) {
+          line += '\n　📅 已剔除 ' + r.yearSkipped + ' 个旧年份视频（' + L115.fmtSize(r.yearSkippedSize) + '，只收 ' + (r.minYearUsed || 0) + ' 年及以后' + (r.yearFound && r.yearFound.length ? '，检出 ' + r.yearFound.join('、') : '') + '）';
+          if (r.yearSkippedNames && r.yearSkippedNames.length) line += '\n　　↳ ' + r.yearSkippedNames.join('、').slice(0, 90);
+        }
+        if (r.noTitle > 0) {
+          line += '\n　🏷 已剔除 ' + r.noTitle + ' 个无名视频（' + L115.fmtSize(r.noTitleSize) + '，只有集数无片名）';
+          if (r.noTitleSample && r.noTitleSample.length) line += '\n　　↳ ' + r.noTitleSample.join('、').slice(0, 90);
         }
         okList.push(line);
       } else {

@@ -16,6 +16,7 @@ const path = require('path');
 const https = require('https');
 const http = require('http');
 const crypto = require('crypto');
+const LTMDB = require('./libtmdb.js');   // TMDB 辅助判定（片名年份兜底），失败自动放行
 
 const UA_PC = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const UA_MOB = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Mobile Safari/537.36';
@@ -382,7 +383,7 @@ async function shareSnap(sc, rc, cid) {
     title: (data.shareinfo && data.shareinfo.share_title) || '',
     count: Number(data.count) || 0,
     dirs: list.filter(function (x) { return x && x.fc === 0 && x.cid; }).map(function (x) { return { name: String(x.n), id: String(x.cid) }; }),
-    files: list.filter(function (x) { return x && x.fc === 1 && x.fid; }).map(function (x) { return { name: String(x.n), id: String(x.fid), size: Number(x.s) || 0 }; })
+    files: list.filter(function (x) { return x && x.fc === 1 && x.fid; }).map(function (x) { return { name: String(x.n), id: String(x.fid), size: Number(x.s) || 0, ctime: Number(x.t) || 0 }; })
   };
 }
 
@@ -400,7 +401,7 @@ async function shareWalk(sc, rc) {
     if (visited > 1) await sleep(400);   /* 节流：目录间隔 400ms，降低 115 风控触发概率 */
     const r = await shareSnap(sc, rc, cur.cid);
     if (!title && r.title) title = r.title;
-    r.files.forEach(function (f) { out.push({ name: cur.path ? cur.path + '/' + f.name : f.name, id: f.id, size: f.size }); });
+    r.files.forEach(function (f) { out.push({ name: cur.path ? cur.path + '/' + f.name : f.name, id: f.id, size: f.size, ctime: f.ctime }); });
     if (out.length > 800) throw new Error('分享文件太多（超过 800 个），请手动转存');
     r.dirs.forEach(function (d) { queue.push({ cid: d.id, path: cur.path ? cur.path + '/' + d.name : d.name }); });
   }
@@ -447,17 +448,28 @@ function hasTitleInName(f) {
   n = n.replace(/\b\d+(\.\d+)?\s*(gb|mb|kb|tb)\b/gi, ' '); // 体积不算名字
   n = n.replace(/杜比|全景声|国英双语|国语|粤语|中英|简繁|双语|特效字幕|简体|繁体|中字|字幕|高码|源码|60帧|30帧|帧率|版本|更新|合集|全集|全\d+集|第[一二三四五六七八九十]+季|修复|DIY|TV版|公映/gi, ' ');
   const tokens = n.split(/[\s._\-—·,，:：;；!！?？【】\[\]（）()「」《》"'“”·]+/).filter(Boolean);
-  const meaningful = tokens.filter(function (t) { return /[a-zA-Z]{2,}/.test(t) || /[\u4e00-\u9fa5]{2,}/.test(t); });
+  /* 片名有效性：中英文 + 繁体/日文汉字 + 日文假名 + 韩文 + 西里尔字母，均为刮削软件可识别的语言。
+   * 这样「오징어게임.S01E01」「进击の巨人」等外语规整命名不会被误判为无名。 */
+  const NAME_RE = /[a-zA-Z]{2,}|[\u4e00-\u9fff]{2,}|[\u3040-\u30ff]{2,}|[\uac00-\ud7af]{2,}|[\u0400-\u04ff]{2,}/;
+  const meaningful = tokens.filter(function (t) { return NAME_RE.test(t); });
   return meaningful.length > 0;
 }
 
 /* 动漫识别（启发式）：关键词（动画/动漫/anime/剧场版）、日文假名（日漫原文）、话数标记（动漫用「话」而电视剧用「集」）。
- * 动漫不参与年份校验（老番新番都收） */
+ * 注意：这里把剧场版也归为动漫，但是否豁免年份由 isAnimeMovie 单独决定。 */
 function isAnimeShare(title, files) {
   const text = String(title || '') + ' ' + (files || []).slice(0, 20).map(function (f) { return String(f.name || ''); }).join(' ');
   if (/动漫|動漫|动画|動畫|アニメ|anime|剧场版|劇場版|劇場アニメ/i.test(text)) return true;
   if (/[\u3040-\u30ff]/.test(text)) return true;                 // 日文假名
   if (/第\s*\d+\s*[话話]/.test(text)) return true;                  // 第N话
+  return false;
+}
+
+/* 动漫电影（剧场版）识别：剧场版/劇場版/劇場アニメ/映画/theatrical 等。
+ * 用户规则：动漫剧集豁免年份校验，但动漫电影（剧场版）不豁免——按出品年份正常筛选。 */
+function isAnimeMovie(title, files) {
+  const text = String(title || '') + ' ' + (files || []).slice(0, 20).map(function (f) { return String(f.name || ''); }).join(' ');
+  if (/剧场版|劇場版|劇場アニメ|劇場电影|映画|theatrical|anime\s*movie|movie版/i.test(text)) return true;
   return false;
 }
 
@@ -469,6 +481,65 @@ function yearsInText(s) {
   t = t.replace(/\b\d{3,4}x\d{3,4}\b/gi, ' ');            // 分辨率矩阵 1920x1080
   const m = t.match(/\b(19[6-9]\d|20[0-4]\d)\b/g);         // 1960-2049
   return m ? m.map(Number) : [];
+}
+
+/* 取文件的创建/上传年份：优先用 115 返回的时间戳 t（Unix 秒）换算成年；
+ * 拿不到时间戳时回退到文件名里的年份（防止接口变更导致全部误杀）。返回 0 表示无法确定。 */
+function fileYear(f) {
+  const ts = Number(f && f.ctime) || 0;
+  if (ts > 0) {
+    const y = new Date(ts * 1000).getFullYear();
+    if (y >= 1960 && y <= 2049) return y;
+  }
+  const ys = yearsInText(f && f.name);
+  return ys.length ? Math.max.apply(null, ys) : 0;
+}
+
+/* 内容年份提取：从标题/文件名里识别作品年份，支持 8 位日期（20250926 → 2025）与独立 4 位年份。
+ * 先剥分辨率/体积/8位日期里的月日，避免 2160p、1920x1080 等误提。 */
+function contentYears(s) {
+  let t = String(s || '');
+  t = t.replace(/\b(2160|1080|720|480|360)p\b/gi, ' ');
+  t = t.replace(/\b\d+(\.\d+)?\s*(gb|mb|kb|tb)\b/gi, ' ');
+  t = t.replace(/\b\d{3,4}x\d{3,4}\b/gi, ' ');
+  // 8 位日期 YYYYMMDD → 保留年份四位
+  t = t.replace(/\b((?:19[6-9]|20[0-4])\d)(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\b/g, '$1 ');
+  const m = t.match(/\b(19[6-9]\d|20[0-4]\d)\b/g);
+  return m ? m.map(Number) : [];
+}
+
+/* 逐文件年份校验：
+ * 【上传日期 ≥ minYear 是全局硬条件，所有资源都必须满足，动漫也不例外】——取 115 文件时间戳 t。
+ * 【内容年份 ≥ minYear】只约束非动漫：以「该文件自己的文件名」年份为准（含 20250926 这种 8 位日期）；
+ *   文件名完全无年份时才退回标题年份兜底——避免「2026压制合集」这类标题把包内老片带飞。
+ *   动漫剧集豁免内容年份（番剧沿用第一季年份），但动漫电影（剧场版）不豁免。
+ * 任一适用维度能确定且 < minYear → 剔除；都确定不了才放行（避免误杀）。 */
+function yearBadVideos(title, files, minYear, tmdbYear) {
+  if (!(minYear > 0)) return [];
+  const animeTv = isAnimeShare(title, files) && !isAnimeMovie(title, files);  // 动漫剧集：豁免内容年份，但仍校验上传日期
+  const titleYears = contentYears(title);
+  // TMDB 年份兜底：仅当文本（标题+文件名）都无年份时才有意义，作为虚拟标题年份
+  const fallbackYears = titleYears.length ? titleYears : (tmdbYear > 0 ? [tmdbYear] : []);
+  const bad = [];
+  (files || []).filter(isVideoFile).forEach(function (f) {
+    // 上传年份 = ctime 换算（全局硬条件）
+    const ts = Number(f && f.ctime) || 0;
+    let uploadY = 0;
+    if (ts > 0) { const y = new Date(ts * 1000).getFullYear(); if (y >= 1960 && y <= 2049) uploadY = y; }
+    let fail = 0;
+    // 条件1（所有资源）：上传日期确定且不达标 → 剔除
+    if (uploadY > 0 && uploadY < minYear) {
+      fail = uploadY;
+    } else if (!animeTv) {
+      // 条件2（仅非动漫）：内容年份以文件名为准 → 标题 → TMDB兜底
+      const fileYs = contentYears(f.name);
+      const cy = fileYs.length ? fileYs : fallbackYears;
+      const contentY = cy.length ? Math.max.apply(null, cy) : 0;
+      if (contentY > 0 && contentY < minYear) fail = contentY;
+    }
+    if (fail) bad.push({ id: f.id, name: String(f.name).split('/').pop(), year: fail, size: Number(f.size) || 0 });
+  });
+  return bad;
 }
 
 /* 转存分享到目录 pid（默认当前绑定的目标目录），返回 {title, files, size, saved, skipped, skippedSize, skippedNames}
@@ -526,37 +597,43 @@ async function saveShare(url, pid) {
     voFiles = walk.files.filter(function (f) { return !isVideoFile(f); });
     if (voFiles.length) walk.files = walk.files.filter(isVideoFile);
   }
-  /* 年份下限防护（分享级）：标题与文件名提取到的最大年份低于 minYear → 整跳（只收近年新作）。
-   * 无任何年份信息的分享放行（不误杀；无名分享已被 noTitle 规则拦截） */
+  /* 年份下限防护（文件级筛选）：逐个视频文件看文件名年份，<minYear 或无年份的老片剔除，
+   * 保留达标的视频继续转存（不整包跳过）。动漫豁免（沿用第一季年份）。
+   * 结果并入返回值的 yearSkipped/yearSkippedSize/yearFound 供群播报。 */
   const minYear = Number(url && typeof url === 'object' && url.minYear) || 0;
-  if (minYear > 0 && !isAnimeShare(walk.title, walk.files)) {
-    const ys = yearsInText(walk.title);
-    walk.files.forEach(function (f) { ys.push.apply(ys, yearsInText(f.name)); });
-    if (ys.length) {
-      const maxYear = Math.max.apply(null, ys);
-      if (maxYear < minYear) {
-        return { title: walk.title, files: 0, size: 0, saved: 0, skipped: 0,
-                 skippedNames: [], tsSkipped: 0, tsSkippedSize: 0, tsSkippedNames: [],
-                 smallSkipped: 0, smallSkippedSize: 0, smallSkippedNames: [], minVidUsed: 0,
-                 videoOnly: 0, videoOnlySize: 0, videoOnlyNames: [],
-                 yearTooOld: maxYear, minYearUsed: minYear };
-      }
+  let yearFiles = [];
+  let yearFound = [];
+  if (minYear > 0) {
+    // TMDB 兜底：仅当标题+所有文件名都无年份时才查；失败/超时/续作一律返回 null 不影响判定
+    let tmdbYear = 0;
+    const textHasYear = contentYears(walk.title).length > 0 || walk.files.some(function (f) { return contentYears(f.name).length > 0; });
+    if (!textHasYear && LTMDB.enabled()) {
+      try { tmdbYear = await LTMDB.yearFor(walk.title); } catch (e) { tmdbYear = 0; }
+      if (tmdbYear) log('info', 'TMDB 兜底年份 ' + tmdbYear + '（文本无年份）', walk.title);
+    }
+    yearFiles = yearBadVideos(walk.title, walk.files, minYear, tmdbYear);
+    if (yearFiles.length) {
+      const drop = {};
+      yearFiles.forEach(function (b) {
+        drop[b.id] = 1;
+        if (b.year > 0 && yearFound.indexOf(b.year) < 0) yearFound.push(b.year);
+      });
+      walk.files = walk.files.filter(function (f) { return !drop[f.id]; });
     }
   }
-  /* 无名文件防护（分享级）：视频文件名全部不含影视名称 → 整个跳过（收到也无法归档）。
-   * 判定只看视频文件——封面/说明等非视频文件不参与（否则一个带剧名的封面就会放行全无名剧集）。
-   * 有任一视频带名字则全转（同一分享命名风格一致，避免剔出缺集） */
+  /* 无名文件防护（文件级剔除）：视频文件名不含影视名称（如「24(1).mkv」「E35.mp4」）→ 剔除，
+   * 有名字的照常转存。与其他规则同为「且」关系：每条各剔各的，剩下的同时满足全部条件。
+   * 判定只看视频文件——封面/说明等非视频文件不参与。全无名时 walk.files 变空，交末尾统一跳过。 */
   const skipNoTitle = !(url && typeof url === 'object' && url.skipNoTitle === false);
   const videoPool = walk.files.filter(isVideoFile);
-  const namelessVideos = skipNoTitle ? videoPool.filter(function (f) { return !hasTitleInName(f); }) : [];
-  if (skipNoTitle && videoPool.length && namelessVideos.length === videoPool.length) {
-    return { title: walk.title, files: 0, size: 0, saved: 0, skipped: 0,
-             skippedNames: [], tsSkipped: 0, tsSkippedSize: 0, tsSkippedNames: [],
-             smallSkipped: 0, smallSkippedSize: 0, smallSkippedNames: [], minVidUsed: 0,
-             videoOnly: 0, videoOnlySize: 0, videoOnlyNames: [],
-             noTitle: namelessVideos.length,
-             noTitleSize: namelessVideos.reduce(function (a, f) { return a + (f.size || 0); }, 0),
-             noTitleSample: namelessVideos.slice(0, 2).map(function (f) { return String(f.name).split('/').pop(); }) };
+  let noTitleFiles = [];
+  if (skipNoTitle) {
+    noTitleFiles = videoPool.filter(function (f) { return !hasTitleInName(f); });
+    if (noTitleFiles.length) {
+      const drop = {};
+      noTitleFiles.forEach(function (f) { drop[f.id] = 1; });
+      walk.files = walk.files.filter(function (f) { return !drop[f.id]; });
+    }
   }
   const skippedSize = skipFiles.reduce(function (a, f) { return a + (f.size || 0); }, 0);
   const tsSize = tsFiles.reduce(function (a, f) { return a + (f.size || 0); }, 0);
@@ -579,9 +656,18 @@ async function saveShare(url, pid) {
     minVidUsed: minVid,
     videoOnly: voFiles.length,
     videoOnlySize: voSize,
-    videoOnlyNames: voFiles.slice(0, 3).map(function (f) { return String(f.name).split('/').pop(); })
+    videoOnlyNames: voFiles.slice(0, 3).map(function (f) { return String(f.name).split('/').pop(); }),
+    yearSkipped: yearFiles.length,
+    yearSkippedSize: yearFiles.reduce(function (a, b) { return a + (b.size || 0); }, 0),
+    yearSkippedNames: yearFiles.slice(0, 3).map(function (b) { return b.name; }),
+    yearFound: yearFound.slice(0, 5),
+    yearNoYear: yearFiles.filter(function (b) { return b.year === 0; }).length,
+    minYearUsed: minYear,
+    noTitle: noTitleFiles.length,
+    noTitleSize: noTitleFiles.reduce(function (a, f) { return a + (f.size || 0); }, 0),
+    noTitleSample: noTitleFiles.slice(0, 2).map(function (f) { return String(f.name).split('/').pop(); })
   };
-  if (!walk.files.length) return ret;   /* 全部为原盘/非视频：不转存 */
+  if (!walk.files.length) return ret;   /* 全部被过滤（原盘/非视频/旧片/无名）：不转存 */
   let saved = 0;
   for (let i = 0; i < walk.files.length; i += 180) {
     if (i > 0) await sleep(2000);   /* 节流：转存批次间隔 2s */
@@ -1144,6 +1230,8 @@ function start() {
   setInterval(function () { watchTick(false).catch(function () {}); }, 5 * 60000);   // 每 5 分钟查一次离线降级
   setTimeout(function () { tick(false).catch(function () {}); }, 25000);             // 启动半分钟后先跑一轮监控
   setTimeout(function () { watchTick(false).catch(function () {}); }, 40000);        // 启动 40 秒后先查一轮降级
+  try { LTMDB.load(); } catch (e) {}
+  setInterval(function () { try { LTMDB.saveCache(); } catch (e) {} }, 5 * 60000);   // 每 5 分钟落盘 TMDB 缓存
 }
 
 module.exports = {
