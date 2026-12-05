@@ -603,7 +603,7 @@ function nameIncomplete(title, files) {
     const hasYear = (fy.length > 0) || (titleYears.length > 0);
     if (!animeTv && !hasYear) missing.push('年份');
     // 集季：剧集（含动漫剧集）必须有 SxxExx / 第N集话 / Exx
-    if (isTv && !/\bS\d{1,2}E\d{1,3}\b/i.test(fn) && !/第\s*\d+\s*[集话期]/i.test(fn) && !/\bE\d{1,3}\b/i.test(fn)) {
+    if (isTv && !/S\d{1,2}\s*E\d{1,3}(?!\d)/i.test(fn) && !/第\s*\d+\s*[集话期]/i.test(fn) && !/E\d{1,3}(?!\d)/i.test(fn)) {
       missing.push('集数');
     }
     if (missing.length) bad.push({ id: f.id, name: fn, missing: missing, size: Number(f.size) || 0 });
@@ -764,7 +764,7 @@ async function saveShare(url, pid) {
    * 保留达标的视频继续转存（不整包跳过）。动漫豁免（沿用第一季年份）。
    * 结果并入返回值的 yearSkipped/yearSkippedSize/yearFound 供群播报。 */
   const minYear = Number(url && typeof url === 'object' && url.minYear) || 0;
-  // 动态时间窗：电影≤movieDays天、电视剧≤tvDays天（0=不启用）。用户规则默认 365/90，由 qqbot 配置传入。
+  // 动态时间窗：电影≤movieDays天、电视剧≤tvDays天（0=不启用）。用户规则默认统一365天，由 qqbot 配置传入。
   const recency = {
     movieDays: Number(url && typeof url === 'object' && url.movieDays) || 0,
     tvDays: Number(url && typeof url === 'object' && url.tvDays) || 0

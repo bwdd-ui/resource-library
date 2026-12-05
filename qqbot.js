@@ -60,10 +60,13 @@ function load() {
   cfg.minVideoSize = (cfg.minVideoSize === undefined) ? 524288000 : (Number(cfg.minVideoSize) || 0);   // 视频文件体积下限，字节（默认 500MB，0=不限）
   cfg.minYear = (cfg.minYear === undefined) ? 2026 : (Number(cfg.minYear) || 0);   // 年份下限：只收该年及以后的影视（默认 2026，0=不限）
   cfg.movieDays = (cfg.movieDays === undefined) ? 365 : (Number(cfg.movieDays) || 0);  // 电影：上传日期必须在最近N天内（默认365天，0=不限）
-  cfg.tvDays = (cfg.tvDays === undefined) ? 90 : (Number(cfg.tvDays) || 0);            // 电视剧：上传/更新日期必须在最近N天内（默认90天，0=不限）
+  cfg.tvDays = (cfg.tvDays === undefined) ? 365 : (Number(cfg.tvDays) || 0);           // 剧集：上传/更新日期必须在最近N天内（默认365天，与电影一致，0=不限）
   cfg.maxShareSize = Number(cfg.maxShareSize) || 1099511627776;   // 单个分享总大小上限，字节（默认 1TB，0=不限）
   cfg.autoRename = cfg.autoRename !== false;  // 转存后自动规范化命名（片名.年份[.SxxExx]），供 symedia 刮削，默认开
   cfg.stockDedup = cfg.stockDedup !== false;   // 存量去重：对比12月1日前115存量，已有集数跳过，默认开
+  cfg.dailySummary = Object.assign({ enabled: true, hour: 21, atQq: '153272457', lastDate: '', sendPrivate: true }, cfg.dailySummary || {});  // 每日转存汇总：默认每天21点私聊发主人，群内@兜底
+  cfg.memberOpenids = cfg.memberOpenids || {};   // 群成员 openid 表（@ 用，QQ号无法直接@）
+  cfg.ownerOpenid = String(cfg.ownerOpenid || '');   // 机器人主人私聊 openid（主人发一条私聊即可捕获）
   cfg.videoOnlyGroups = Array.isArray(cfg.videoOnlyGroups) ? cfg.videoOnlyGroups.map(String).slice(0, 20) : [];
   // videoOnlyGroups：启用「仅转存视频文件」防投毒规则的群 openid 列表（QQ 群 openid 为机器人维度固定值）
 }
@@ -229,6 +232,32 @@ function pruneDone() {
 const CAPS = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣', '9️⃣', '🔟'];
 function cap(i) { return i < 10 ? CAPS[i] : '▪️' + (i + 1); }
 
+/* 标题瘦身：从冗长的分享标题里提取核心「片名 (年份)」，去掉主演/每集大小/格式后缀。
+ * 例：「银狐(1993版)【连续剧30全集】黄日华.主演.港版国语中字[每集约3.8G]1080i.ts」→「银狐 (1993)」 */
+function shortTitle(t) {
+  let s = String(t || '').trim();
+  if (!s) return '';
+  // 优先取「片名(年份)」或「片名 年份」：年份及之前保留，之后丢弃
+  const ym = s.match(/[（(]?\s*(19[6-9]\d|20[0-4]\d)\s*[版年]?\s*[)）]?/);
+  if (ym) {
+    let name = s.slice(0, ym.index).trim();
+    // 年份出现在开头（如「1993【ATV】银狐」）：片名在年份之后，取年份后的首个有效片段
+    if (!name && ym.index <= 2) {
+      const after = s.slice(ym.index + ym[0].length)
+        .replace(/^[】\]）)\s]+/, '')                      // 去掉年份后紧跟的右括号
+        .split(/[【\[】\]\s.]/).filter(Boolean)
+        .filter(function (x) { return !/^(1080|2160|720|fox|国粤|双语|全集|连续剧)/i.test(x); });
+      name = after.slice(0, 2).join(' ');
+    }
+    s = (name ? name + ' ' : '') + '(' + ym[1] + ')';
+  } else {
+    // 无年份：截到第一个冗余标记（【/[/主演/连续剧/全集 等）
+    s = s.split(/[【\[]|主演|连续剧|全集|每集|国语|中字|\.2160|\.1080|\.720/i)[0];
+  }
+  s = s.replace(/[\s._\-—·]+$/g, '').trim();
+  return s.slice(0, 40) || String(t || '').slice(0, 40);
+}
+
 /* 115 原始报错 → 群友看得懂的提示（日志仍记原始错误） */
 function friendlyErr(m) {
   m = String(m || '');
@@ -294,30 +323,131 @@ async function reply(chatId, isGroup, msgId, content) {
   }
 }
 
+/* 文件名样例展示：按「完整文件名」拼接，不切断半个名字；超长时减少条目并标注「等N个」。 */
+function briefNames(arr, total, maxLen) {
+  arr = arr || [];
+  maxLen = maxLen || 90;
+  const full = total != null ? total : arr.length;
+  if (!arr.length) return '';
+  let lines = [];
+  for (const n of arr) {
+    const test = lines.concat([String(n)]).join('、');
+    if (test.length > maxLen) break;
+    lines.push(String(n));
+  }
+  if (!lines.length) lines = [String(arr[0]).slice(0, maxLen - 2) + '…'];
+  let out = lines.join('、');
+  if (full > lines.length) out += ' 等 ' + full + ' 个';
+  return out;
+}
+
+/* 跳过项压缩：把多条「⏭️片名 / 原因」合并成按片名分组的紧凑汇总，避免同剧多版本刷屏。
+ * 输入：skipList 数组；输出：压缩后的字符串（可能多行）。
+ * 同剧（片名+年份相同）合并为一条，原因按数量累加；单剧单条则原样保留关键信息。 */
+function compressSkips(skipList) {
+  if (!skipList || !skipList.length) return '';
+  const groups = {};   // key=片名 → {titles:Set, reasons:{原因:数量}, order}
+  const order = [];
+  skipList.forEach(function (item, idx) {
+    const lines = String(item).split('\n');
+    const head = lines[0].replace(/^(⏭️|⛔|✅|❌)\s*/, '').trim();
+    const key = shortTitle(head) || head;
+    const detail = lines.slice(1).join(' ');
+    if (!groups[key]) { groups[key] = { reasons: {}, n: 0, sampleTitle: head }; order.push(key); }
+    const g = groups[key];
+    g.n++;
+    // 从 detail 里提取原因+数量（如「TS 视频 30 个 · 110.21 GB」→ 原因"TS视频" 数量30）
+    const reasonRe = /(ISO 原盘|TS 视频|小体积视频|非视频|旧年份视频|电影上传超\d+天|电视剧上传超\d+天|命名不规范|文件名信息不全|存量已有|文件名未包含影视名称)/g;
+    let mm;
+    while ((mm = reasonRe.exec(detail)) !== null) {
+      const rsn = mm[1];
+      const numM = detail.slice(mm.index).match(/(\d+)\s*个/);
+      const cnt = numM ? parseInt(numM[1], 10) : 1;
+      g.reasons[rsn] = (g.reasons[rsn] || 0) + cnt;
+    }
+  });
+  const out = [];
+  order.forEach(function (key) {
+    const g = groups[key];
+    const rsn = Object.keys(g.reasons);
+    let line = '⏭️ ' + g.sampleTitle;
+    if (g.n > 1) line += '（' + g.n + ' 个版本）';
+    if (rsn.length) {
+      line += '\n　' + rsn.map(function (r) {
+        const c = g.reasons[r];
+        return r + (c > 1 ? ' ' + c + ' 个' : '');
+      }).join('、');
+      line += '，已跳过';
+    } else if (g.n === 1) {
+      // 无结构化原因（如超大包）：取原文第二行精简
+      const origin = skipList.find(function (it) { return it.indexOf(g.sampleTitle) >= 0; });
+      if (origin) {
+        const d = String(origin).split('\n').slice(1).join(' ').trim();
+        if (d) line += '\n　' + d.slice(0, 80);
+      }
+    }
+    out.push(line);
+  });
+  return out.join('\n\n');
+}
+
+/* 把行里的数量/容量数字加粗（如「30 个 · 110.21 GB」→「**30** 个 · **110.21 GB**」），
+ * 只在 Markdown 卡片里用，纯文本回退不受影响。 */
+function boldNums(s) {
+  return String(s || '')
+    .replace(/(\d+(?:\.\d+)?)\s*(GB|MB|TB|KB)/gi, '**$1 $2**')
+    .replace(/(\d+)\s*(个|集|天)/g, '**$1** $2');
+}
+
 /* Markdown 回执：解决纯文本太长排版乱。msg_type=2，2026-04 起全机器人开放、无需模板。
  * 把现有纯文本回执（✅标题 / 💾信息 / 🗑✂️📉📅🏷剔除 / ↳明细）包装成 Markdown：
  *   首行做二级标题，明细行做列表，段落间空行保留。按 1500 字符分片，msg_seq 递增。 */
 function plainToMd(text) {
   const lines = String(text || '').split('\n');
   const out = [];
-  lines.forEach(function (ln, idx) {
-    if (!ln.trim()) { out.push(''); return; }
-    // 首个汇总标题行（✅ / ⏭️ / ❌ 开头，且无前导空格）→ 二级标题
-    if (idx === 0 && /^(✅|⏭️|❌|⛔|ℹ️)/.test(ln)) {
-      out.push('## ' + ln.trim());
+  let title = '', isSkip = false;
+  let body = [];   // 卡片正文行（不含标题）
+  lines.forEach(function (ln) {
+    const t = ln.trim();
+    // 首个汇总标题行（✅ / ⏭️ / ❌ / ⛔ 开头，无前导空格）→ 卡片头
+    if (!title && /^(✅|⏭️|❌|⛔|ℹ️)/.test(t)) {
+      title = t;
+      isSkip = /^(⏭️|❌|⛔)/.test(t);
       return;
     }
-    // ↳ 明细 → 缩进列表项
-    if (/^\s*↳/.test(ln)) {
-      out.push('  - ' + ln.replace(/^\s*↳\s*/, ''));
-      return;
+    body.push(ln);
+  });
+  // 无标题（异常输入）→ 退回原逻辑
+  if (!title) {
+    const fb = [];
+    lines.forEach(function (ln, idx) {
+      if (!ln.trim()) { fb.push(''); return; }
+      if (/^\s*↳/.test(ln)) fb.push('  - ' + ln.replace(/^\s*↳\s*/, ''));
+      else if (/^\s*[💾🗑✂️📉🛡📅🏷♻️🚫📛]/.test(ln)) fb.push('- ' + ln.trim());
+      else fb.push(ln);
+    });
+    return fb.join('\n');
+  }
+  // 卡片头（二级标题 + 分割线）
+  out.push('## ' + title);
+  out.push('***');
+  // 正文：用块引用 > 框成卡片主体；明细行转列表项
+  body.forEach(function (ln) {
+    if (!ln.trim()) { out.push('>'); return; }
+    const t = ln.trim();
+    if (/^↳/.test(t)) {
+      out.push('>   - ' + t.replace(/^↳\s*/, ''));
+    } else if (/^(⏭️|✅|❌|⛔)/.test(t)) {
+      out.push('> **' + t + '**');   // 每个分享的小标题（多分享时独立成组）
+    } else if (/^[💾🗑✂️📉🛡📅🏷♻️🚫📛]/u.test(t)) {
+      out.push('> - ' + boldNums(t));   // 剔除行数字加粗，量级一眼可见
+    } else if (/^[1-9🔢]/.test(t) || /^[0-9]️⃣/.test(t)) {
+      out.push('> **' + t + '**');   // 编号片名行加粗
+    } else if (/全部被过滤|超过上限/.test(t)) {
+      out.push('> ' + boldNums(t));   // 跳过原因行数字加粗
+    } else {
+      out.push('> ' + t);
     }
-    // 带 emoji 的剔除/信息行 → 列表
-    if (/^\s*[💾🗑✂️📉🛡📅🏷]/.test(ln)) {
-      out.push('- ' + ln.trim());
-      return;
-    }
-    out.push(ln);
   });
   return out.join('\n');
 }
@@ -431,6 +561,36 @@ function pushTargets() {
   return Object.keys(cfg.activeGroups).filter(function (g) { return now - cfg.activeGroups[g] < 7 * 86400000; });
 }
 
+/* 私聊主动消息（发给机器人主人）：C2C 接口 /v2/users/{openid}/messages */
+async function pushPrivate(content, openid) {
+  if (!openid) return { sent: 0, reason: 'no_openid' };
+  if (!cfg.appId || !cfg.secret || !cfg.on) return { sent: 0, reason: 'off' };
+  await fetchToken().catch(function () {});
+  const path1 = '/v2/users/' + encodeURIComponent(openid) + '/messages';
+  /* C2C 私聊用纯文本(msg_type:0)：实测官方对私聊 markdown(msg_type:2) 返回「无效markdown content」400。
+   * 把 markdown 标记转成纯文本排版。 */
+  const plain = String(content)
+    .replace(/^##\s*/gm, '')
+    .replace(/\*\*/g, '')
+    .replace(/^\s*-\s+/gm, '  · ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  const body = JSON.stringify({ content: plain.slice(0, 1000), msg_type: 0 });
+  try {
+    let res = await raw(API + path1, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'QQBot ' + accessToken }, body: body });
+    if (res.status === 401 || res.status === 499) {
+      await fetchToken(true);
+      res = await raw(API + path1, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'QQBot ' + accessToken }, body: body });
+    }
+    if (res.status === 200 || res.status === 202) return { sent: 1 };
+    log('error', '私聊汇总发送失败 HTTP ' + res.status + '：' + res.text.slice(0, 150), openid.slice(0, 12));
+    return { sent: 0, reason: 'http_' + res.status };
+  } catch (e) {
+    log('error', '私聊汇总异常：' + e.message, openid.slice(0, 12));
+    return { sent: 0, reason: 'exception' };
+  }
+}
+
 async function pushToGroups(content) {
   const targets = pushTargets();
   if (!targets.length) {
@@ -492,12 +652,151 @@ async function notifyTest(text) {
   return r;
 }
 
+/* ---------------- 每日转存汇总 ----------------
+ * 每天固定时间把当天转存/跳过统计发一次到群，避免被刷屏淹没。
+ * 开头 @指定QQ（写文本保证可搜索）+ 若抓到该成员 openid 则真正 @。 */
+function buildDailySummary() {
+  const now = new Date();
+  const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const logs = cfg.log || [];
+  let okShares = 0, okFiles = 0, okBytes = 0;
+  const skipReasons = {};
+  const titles = [];
+  logs.forEach(function (e) {
+    const at = Number(e.at) || 0;
+    if (at < dayStart) return;
+    const m = String(e.msg || '');
+    const sm = /转存成功\s+(\d+)\s+个文件\s+([\d.]+)\s*(GB|MB|TB)/.exec(m);
+    if (sm) {
+      okShares++; okFiles += parseInt(sm[1], 10);
+      const sz = parseFloat(sm[2]) * (sm[3] === 'TB' ? 1024 * 1024 : sm[3] === 'GB' ? 1024 : 1);
+      okBytes += sz * 1024 * 1024;
+      const t = String(e.detail || '').split('|')[0].trim();
+      if (t) titles.push(t);
+    }
+    if (m.indexOf('已全部跳过') >= 0) {
+      let reason = '其他';
+      if (m.indexOf('存量已有') >= 0) reason = '存量重复';
+      else if (m.indexOf('ISO') >= 0) reason = 'ISO原盘';
+      else if (m.indexOf('上传超') >= 0) reason = '上传超期';
+      else if (m.indexOf('旧年份') >= 0) reason = '旧年份';
+      else if (m.indexOf('小体积') >= 0) reason = '小体积';
+      else if (m.indexOf('信息不全') >= 0) reason = '信息不全';
+      else if (m.indexOf('无名') >= 0 || m.indexOf('文件名未包含') >= 0) reason = '无名';
+      else if (m.indexOf('TS') >= 0) reason = 'TS视频';
+      else if (m.indexOf('非视频') >= 0) reason = '非视频';
+      skipReasons[reason] = (skipReasons[reason] || 0) + 1;
+    }
+  });
+  const skipTotal = Object.values(skipReasons).reduce(function (a, b) { return a + b; }, 0);
+  const ds = cfg.dailySummary || {};
+  const atQq = String(ds.atQq || '');
+  // 找 @目标 的 openid：优先用显式绑定，其次从 memberOpenids 猜（需对方发过言）
+  const atOpenid = String(ds.atOpenid || '');
+  const atHead = atQq ? '@' + atQq + ' ' : '';
+  let text = '## 📊 每日转存汇总（' + (now.getMonth() + 1) + '/' + now.getDate() + '）\n\n';
+  text += atHead + '\n\n';
+  text += '✅ 转存成功 **' + okShares + '** 个分享 · ' + okFiles + ' 个文件 · ' + L115.fmtSize(okBytes) + '\n';
+  text += '⏭️ 跳过 **' + skipTotal + '** 个';
+  const rk = Object.keys(skipReasons).sort(function (a, b) { return skipReasons[b] - skipReasons[a]; });
+  if (rk.length) text += '（' + rk.map(function (k) { return k + ' ' + skipReasons[k]; }).join('、') + '）';
+  if (titles.length) {
+    text += '\n\n📥 今日入库：\n';
+    titles.slice(0, 12).forEach(function (t) { text += '- ' + t.slice(0, 40) + '\n'; });
+    if (titles.length > 12) text += '- …另有 ' + (titles.length - 12) + ' 个';
+  }
+  return { text: text, atOpenid: atOpenid, okShares: okShares, skipTotal: skipTotal };
+}
+
+/* 发 Markdown 主动消息到群（msg_type=2），支持 <@openid> 真正 @ 人 */
+async function pushMarkdownToGroups(content) {
+  if (!cfg.appId || !cfg.secret || !cfg.on) return { sent: 0, reason: 'off' };
+  const targets = pushTargets();
+  if (!targets.length) return { sent: 0, reason: 'no_group' };
+  await fetchToken().catch(function () {});
+  let sent = 0;
+  for (const gid of targets) {
+    const path1 = '/v2/groups/' + encodeURIComponent(gid) + '/messages';
+    const body = JSON.stringify({ content: String(content).slice(0, 4000), msg_type: 2 });
+    try {
+      let res = await raw(API + path1, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'QQBot ' + accessToken }, body: body });
+      if (res.status === 401 || res.status === 499) {
+        await fetchToken(true);
+        res = await raw(API + path1, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'QQBot ' + accessToken }, body: body });
+      }
+      if (res.status === 200 || res.status === 202) sent++;
+      else log('error', '汇总Markdown发送失败 HTTP ' + res.status + '：' + res.text.slice(0, 120), gid);
+    } catch (e) { log('error', '汇总Markdown异常：' + e.message, gid); }
+    await new Promise(function (r) { setTimeout(r, 800); });
+  }
+  return { sent: sent };
+}
+
+async function sendDailySummary() {
+  try {
+    const s = buildDailySummary();
+    const ds = cfg.dailySummary || {};
+    let text = s.text;
+    let privateSent = 0, groupSent = 0;
+    /* 方式1（首选）：私聊发给主人 openid——不被群消息淹没 */
+    if (ds.sendPrivate !== false && cfg.ownerOpenid) {
+      // 私聊里不用 @（就发给本人），去掉独立的 @QQ 行（可能有尾部空格）
+      let privateText = text.replace(/^@[^\n]*\n+/m, '').replace(/^@[^\n]+$/m, '').replace(/\n{3,}/g, '\n\n');
+      const pr = await pushPrivate(privateText, cfg.ownerOpenid);
+      privateSent = pr.sent;
+    }
+    /* 方式2（兜底）：发群里 + 文本@QQ（保证可搜索）+ 抓到openid则真@ */
+    let groupText = text;
+    if (s.atOpenid) groupText = text.replace('@' + String(ds.atQq || '') + ' ', '<@' + s.atOpenid + '> ');
+    const gr = await pushMarkdownToGroups(groupText);
+    groupSent = gr.sent;
+    log('info', '每日汇总已发送（成功' + s.okShares + '/跳过' + s.skipTotal + '，私聊' + privateSent + '·群' + groupSent + '）' + (cfg.ownerOpenid ? ' 已私聊主人' : ' 未抓到主人openid(仅群发)'), '');
+    return { ok: true, privateSent: privateSent, groupSent: groupSent, hasOwner: !!cfg.ownerOpenid, summary: s };
+  } catch (e) {
+    log('error', '每日汇总发送异常：' + e.message, '');
+    return { ok: false, error: e.message };
+  }
+}
+
+async function maybeDailySummary() {
+  const ds = cfg.dailySummary || {};
+  if (!ds.enabled || !cfg.on) return;
+  const now = new Date();
+  const todayKey = now.getFullYear() + '-' + (now.getMonth() + 1) + '-' + now.getDate();
+  if (ds.lastDate === todayKey) return;              // 今天已发
+  if (now.getHours() < (Number(ds.hour) || 21)) return;  // 未到点
+  ds.lastDate = todayKey;
+  save();
+  await sendDailySummary();
+}
+
 async function onMessage(type, d) {
   const isGroup = type !== 'C2C_MESSAGE_CREATE';
   const isBulk = type === 'GROUP_MESSAGE_CREATE';   // 全量群消息（平台开启「接收所有消息」后），无需 @
   const msgId = String(d.id || '');
   const chatId = isGroup ? String(d.group_openid || '') : String(d.user_openid || (d.author && d.author.user_openid) || '');
   const text = String(d.content || '').replace(/<@!?\d+>/g, '').trim();
+
+  /* 记录群成员 member_openid（官方 API 的 @ 只能用 openid，不能用 QQ 号）。
+   * 让需要被 @ 的人（如 153272457）先在群里发一条消息，这里就会记下它的 openid，
+   * 之后每日汇总即可用 <@openid> @ 到它。 */
+  if (isGroup && d.author) {
+    const mo = String(d.author.member_openid || '');
+    if (mo) {
+      cfg.memberOpenids = cfg.memberOpenids || {};
+      cfg.memberOpenids[mo] = Date.now();
+    }
+  }
+  /* 捕获私聊（主人）openid：官方机器人私聊也要 openid，主人发一条私聊即可记下，
+   * 之后每日汇总直接私聊发给主人，避免群消息刷屏看不到。 */
+  if (!isGroup && d.author) {
+    const uo = String(d.author.user_openid || d.user_openid || '');
+    if (uo && uo !== cfg.ownerOpenid) {
+      cfg.ownerOpenid = uo;
+      log('info', '已捕获私聊主人 openid（每日汇总将私聊发送）', uo.slice(0, 12) + '...');
+      save();
+    }
+  }
 
   /* 空文本探针：卡片/富媒体消息在官方 API 下 content 通常为空——记录特征字段辅助判断能否解析出链接 */
   if (!text && (d.attachments || d.content === '')) {
@@ -590,15 +889,15 @@ async function onMessage(type, d) {
         pruneDone();
         save();
         log('info', '分享总大小超限，已跳过（' + L115.fmtSize(r.oversize) + ' > 上限 ' + L115.fmtSize(r.limitUsed) + '）', r.title || lk.share_code);
-        skipList.push('⛔ ' + String(r.title || lk.share_code).slice(0, 55) + '\n　分享总大小 ' + L115.fmtSize(r.oversize) + ' 超过上限 ' + L115.fmtSize(r.limitUsed) + '，已按规则跳过');
+        skipList.push('⛔ ' + shortTitle(r.title || lk.share_code) + '\n　分享总大小 ' + L115.fmtSize(r.oversize) + ' 超过上限 ' + L115.fmtSize(r.limitUsed) + '，已按规则跳过');
       } else if (r && r.saved === 0 && r.noTitle > 0) {
         /* 全部文件名不含影视名称：记 done，群内公示跳过 */
         cfg.done[lk.share_code] = Date.now();
         pruneDone();
         save();
         log('info', '文件名全部不含影视名称，已跳过（' + r.noTitle + ' 个 · ' + L115.fmtSize(r.noTitleSize) + '）', r.title || lk.share_code);
-        let nl = '⏭️ ' + String(r.title || lk.share_code).slice(0, 55) + '\n　文件名未包含影视名称（' + r.noTitle + ' 个视频 · ' + L115.fmtSize(r.noTitleSize) + '），无法归档，已按规则跳过';
-        if (r.noTitleSample && r.noTitleSample.length) nl += '\n　　↳ ' + r.noTitleSample.join('、').slice(0, 80);
+        let nl = '⏭️ ' + shortTitle(r.title || lk.share_code) + '\n　文件名未包含影视名称（' + r.noTitle + ' 个视频 · ' + L115.fmtSize(r.noTitleSize) + '），无法归档，已按规则跳过';
+        if (r.noTitleSample && r.noTitleSample.length) nl += '\n　　↳ ' + briefNames(r.noTitleSample, r.noTitle, 80);
         skipList.push(nl);
       } else if (r && r.saved === 0 && (r.skipped > 0 || r.tsSkipped > 0 || r.smallSkipped > 0 || r.videoOnly > 0 || r.yearSkipped > 0 || r.unfriendly > 0 || r.incomplete > 0 || r.stockDup > 0)) {
         /* 全部为 ISO 原盘 / TS 视频流 / 非视频文件：记 done 防重复处理，提示跳过（不记 fail） */
@@ -610,59 +909,59 @@ async function onMessage(type, d) {
         if (r.tsSkipped > 0) parts.push('TS 视频 ' + r.tsSkipped + ' 个 · ' + L115.fmtSize(r.tsSkippedSize));
         if (r.smallSkipped > 0) parts.push('小体积视频 ' + r.smallSkipped + ' 个 · ' + L115.fmtSize(r.smallSkippedSize));
         if (r.videoOnly > 0) parts.push('非视频 ' + r.videoOnly + ' 个 · ' + L115.fmtSize(r.videoOnlySize));
-        if (r.yearSkipped > 0) parts.push((r.recencySkipped === r.yearSkipped ? (r.recencyIsTv ? '电视剧上传超' + (r.recencyTvDays || 90) + '天' : '电影上传超' + (r.recencyMovieDays || 365) + '天') : '旧年份视频') + ' ' + r.yearSkipped + ' 个 · ' + L115.fmtSize(r.yearSkippedSize) + (r.yearFound && r.yearFound.length ? '（检出 ' + r.yearFound.join('、') + '）' : ''));
+        if (r.yearSkipped > 0) parts.push((r.recencySkipped === r.yearSkipped ? (r.recencyIsTv ? '电视剧上传超' + (r.recencyTvDays || 365) + '天' : '电影上传超' + (r.recencyMovieDays || 365) + '天') : '旧年份视频') + ' ' + r.yearSkipped + ' 个 · ' + L115.fmtSize(r.yearSkippedSize) + (r.yearFound && r.yearFound.length ? '（检出 ' + r.yearFound.join('、') + '）' : ''));
         if (r.unfriendly > 0) parts.push('命名不规范 ' + r.unfriendly + ' 个 · ' + L115.fmtSize(r.unfriendlySize));
         if (r.incomplete > 0) parts.push('文件名信息不全 ' + r.incomplete + ' 个 · ' + L115.fmtSize(r.incompleteSize));
         if (r.stockDup > 0) parts.push('存量已有 ' + r.stockDup + ' 个 · ' + L115.fmtSize(r.stockDupSize));
         const skipReason = '全部被过滤（' + parts.join('，') + '），已按规则跳过';
         log('info', '已全部跳过：' + skipReason, r.title || lk.share_code);
-        skipList.push('⏭️ ' + String(r.title || lk.share_code).slice(0, 55) + '\n　' + skipReason);
+        skipList.push('⏭️ ' + shortTitle(r.title || lk.share_code) + '\n　' + skipReason);
       } else if (r) {
         cfg.done[lk.share_code] = Date.now();
         pruneDone();
         save();
         log('ok', '转存成功 ' + r.files + ' 个文件 ' + L115.fmtSize(r.size) + (r.skipped ? '（剔除 ISO ' + r.skipped + ' 个 ' + L115.fmtSize(r.skippedSize) + '）' : ''), r.title || lk.share_code);
         /* 排版：编号键帽 + 标题行 / 💾 信息行 / 🗑 剔除行（条目间由汇总处加空行） */
-        let line = cap(okList.length) + ' ' + String(r.title || lk.share_code).slice(0, 55);
+        let line = cap(okList.length) + ' ' + shortTitle(r.title || lk.share_code);
         line += '\n　💾 ' + r.files + ' 个文件 · ' + L115.fmtSize(r.size);
         if (r.skipped > 0) {
           line += '\n　🗑 已剔除 ' + r.skipped + ' 个 ISO 原盘（' + L115.fmtSize(r.skippedSize) + '）';
-          if (r.skippedNames && r.skippedNames.length) line += '\n　　↳ ' + r.skippedNames.join('、').slice(0, 90);
+          if (r.skippedNames && r.skippedNames.length) line += '\n　　↳ ' + briefNames(r.skippedNames, r.skipped);
         }
         if (r.tsSkipped > 0) {
           line += '\n　✂️ 已剔除 ' + r.tsSkipped + ' 个 TS 视频文件（' + L115.fmtSize(r.tsSkippedSize) + '）';
-          if (r.tsSkippedNames && r.tsSkippedNames.length) line += '\n　　↳ ' + r.tsSkippedNames.join('、').slice(0, 90);
+          if (r.tsSkippedNames && r.tsSkippedNames.length) line += '\n　　↳ ' + briefNames(r.tsSkippedNames, r.tsSkipped);
         }
         if (r.smallSkipped > 0) {
           line += '\n　📉 已剔除 ' + r.smallSkipped + ' 个小体积视频（' + L115.fmtSize(r.smallSkippedSize) + '，单文件 < ' + L115.fmtSize(r.minVidUsed) + '）';
-          if (r.smallSkippedNames && r.smallSkippedNames.length) line += '\n　　↳ ' + r.smallSkippedNames.join('、').slice(0, 90);
+          if (r.smallSkippedNames && r.smallSkippedNames.length) line += '\n　　↳ ' + briefNames(r.smallSkippedNames, r.smallSkipped);
         }
         if (r.videoOnly > 0) {
           line += '\n　🛡 已剔除 ' + r.videoOnly + ' 个非视频文件（' + L115.fmtSize(r.videoOnlySize) + '，防投毒规则）';
-          if (r.videoOnlyNames && r.videoOnlyNames.length) line += '\n　　↳ ' + r.videoOnlyNames.join('、').slice(0, 90);
+          if (r.videoOnlyNames && r.videoOnlyNames.length) line += '\n　　↳ ' + briefNames(r.videoOnlyNames, r.videoOnly);
         }
         if (r.yearSkipped > 0) {
           const yReason = (r.recencySkipped === r.yearSkipped)
-            ? (r.recencyIsTv ? '电视剧上传超 ' + (r.recencyTvDays || 90) + ' 天' : '电影上传超 ' + (r.recencyMovieDays || 365) + ' 天')
+            ? (r.recencyIsTv ? '电视剧上传超 ' + (r.recencyTvDays || 365) + ' 天' : '电影上传超 ' + (r.recencyMovieDays || 365) + ' 天')
             : ('年份早于 ' + (r.minYearUsed || 0) + (r.yearFound && r.yearFound.length ? '，检出 ' + r.yearFound.join('、') : ''));
           line += '\n　📅 已剔除 ' + r.yearSkipped + ' 个视频（' + yReason + ' · ' + L115.fmtSize(r.yearSkippedSize) + '）';
-          if (r.yearSkippedNames && r.yearSkippedNames.length) line += '\n　　↳ ' + r.yearSkippedNames.join('、').slice(0, 90);
+          if (r.yearSkippedNames && r.yearSkippedNames.length) line += '\n　　↳ ' + briefNames(r.yearSkippedNames, r.yearSkipped);
         }
         if (r.noTitle > 0) {
           line += '\n　🏷 已剔除 ' + r.noTitle + ' 个无名视频（' + L115.fmtSize(r.noTitleSize) + '，只有集数无片名）';
-          if (r.noTitleSample && r.noTitleSample.length) line += '\n　　↳ ' + r.noTitleSample.join('、').slice(0, 90);
+          if (r.noTitleSample && r.noTitleSample.length) line += '\n　　↳ ' + briefNames(r.noTitleSample, r.noTitle);
         }
         if (r.unfriendly > 0) {
           line += '\n　🚫 已剔除 ' + r.unfriendly + ' 个命名不规范视频（' + L115.fmtSize(r.unfriendlySize) + '，方括号堆砌无有效片名）';
-          if (r.unfriendlySample && r.unfriendlySample.length) line += '\n　　↳ ' + r.unfriendlySample.join('、').slice(0, 90);
+          if (r.unfriendlySample && r.unfriendlySample.length) line += '\n　　↳ ' + briefNames(r.unfriendlySample, r.unfriendly);
         }
         if (r.incomplete > 0) {
           line += '\n　📛 已剔除 ' + r.incomplete + ' 个信息不全视频（' + L115.fmtSize(r.incompleteSize) + '，缺片名/年份/集季）';
-          if (r.incompleteSample && r.incompleteSample.length) line += '\n　　↳ ' + r.incompleteSample.join('、').slice(0, 90);
+          if (r.incompleteSample && r.incompleteSample.length) line += '\n　　↳ ' + briefNames(r.incompleteSample, r.incomplete);
         }
         if (r.stockDup > 0) {
           line += '\n　♻️ 已剔除 ' + r.stockDup + ' 个存量已有的集数（' + L115.fmtSize(r.stockDupSize) + '，12月1日前已入库）';
-          if (r.stockDupSample && r.stockDupSample.length) line += '\n　　↳ ' + r.stockDupSample.join('、').slice(0, 90);
+          if (r.stockDupSample && r.stockDupSample.length) line += '\n　　↳ ' + briefNames(r.stockDupSample, r.stockDup);
         }
         okList.push(line);
       } else {
@@ -674,15 +973,44 @@ async function onMessage(type, d) {
       if (i < pending.length - 1) await new Promise(function (rr) { setTimeout(rr, 1500); });   /* 多链接间隔 1.5s */
     }
     if (okList.length) {
+      /* 成功置顶+跳过折叠：成功项完整展示，跳过的压成一行分类汇总，避免刷屏淹没入库结果 */
       let msg = '✅ 已转存 ' + okList.length + ' 个分享 → 「待归档」\n\n' + okList.join('\n\n');
-      if (skipList.length) msg += '\n\n' + skipList.join('\n\n');
-      if (skipped && !forceIso) msg += '\n\n⏭️ 另有 ' + skipped + ' 个之前已转存，跳过';
+      if (skipList.length) {
+        // 紧凑多行列表：每剧一行「• 剧名 — 原因」，不用 ⏭️（会被 markdown 渲染成小图标挤成一坨）
+        const skipLines = compressSkips(skipList).split('\n\n').map(function (blk) {
+          const ls = blk.split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
+          if (!ls.length) return '';
+          const name = ls[0].replace(/^(⏭️|⛔)\s*/, '').trim();
+          const reason = (ls[1] || '').replace(/，已跳过$/, '').trim();
+          return '　· ' + name + (reason ? ' — ' + reason : '');
+        }).filter(Boolean).slice(0, 8);   // 最多列8部，更多则汇总
+        msg += '\n\n⏭️ 另跳过 ' + skipList.length + ' 个：\n' + skipLines.join('\n');
+        if (skipList.length > 8) msg += '\n　· …等 ' + skipList.length + ' 个';
+      }
+      if (skipped && !forceIso) msg += '\n\n⏭️ 之前已转存 ' + skipped + ' 个，跳过';
       if (failList.length) msg += '\n\n' + failList.join('\n\n');
       if (msg.length > 7000) msg = msg.slice(0, 7000) + '\n…（内容过长已截断）';   /* Markdown 5 片 × 1500 容量 */
       await replyMd(chatId, isGroup, msgId, msg);   // 转存回执走 Markdown，排版清爽
     } else if (skipList.length) {
-      let msg = skipList.join('\n\n') + '\n\n💡 想收原盘的话，重新发链接并在消息里带上「要ISO」';
-      if (skipped && !forceIso) msg += '\n\n⏭️ 另有 ' + skipped + ' 个之前已转存，跳过';
+      /* 提示语按实际剔除原因动态生成——不再一律说"想收原盘带要ISO"（TS/年份/存量等场景会误导） */
+      let tip = '';
+      const allSkip = skipList.join(' ');
+      if (/TS 视频/.test(allSkip) && !/ISO 原盘/.test(allSkip)) {
+        tip = '💡 这批主要是 TS 视频流被剔除。TS 不便播放且体积大，如需保留请告诉我调整规则';
+      } else if (/存量已有/.test(allSkip)) {
+        tip = '💡 这批在 12月1日前的存量里已经有了，按去重规则跳过';
+      } else if (/上传超|旧年份/.test(allSkip)) {
+        tip = '💡 这批上映/上传日期超期（所有视频资源>365天），按时间窗口规则跳过';
+      } else if (/小体积/.test(allSkip)) {
+        tip = '💡 这批视频单文件小于 500MB，按小体积规则剔除';
+      } else if (/ISO 原盘/.test(allSkip)) {
+        tip = '💡 想收原盘的话，重新发链接并在消息里带上「要ISO」';
+      } else if (/文件名信息不全|命名不规范|文件名未包含/.test(allSkip)) {
+        tip = '💡 这批文件名缺少片名/年份/集季，刮削软件识别不了，按命名规则跳过';
+      }
+      let msg = '⏭️ ' + skipList.length + ' 个分享全部跳过\n\n' + compressSkips(skipList);
+      if (tip) msg += '\n\n' + tip;
+      if (skipped && !forceIso) msg += '\n\n之前已转存 ' + skipped + ' 个，跳过';
       if (failList.length) msg += '\n\n' + failList.join('\n\n');
       await replyMd(chatId, isGroup, msgId, msg);
     } else if (failList.length && failList.every(function (f) { return /HTTP 40[35]/.test(f); })) {
@@ -714,6 +1042,9 @@ function status() {
     tvDays: cfg.tvDays,
     autoRename: cfg.autoRename,
     stockDedup: cfg.stockDedup,
+    dailySummary: cfg.dailySummary,
+    ownerOpenid: cfg.ownerOpenid ? cfg.ownerOpenid.slice(0, 12) + '...' : '',
+    memberOpenids: Object.keys(cfg.memberOpenids || {}).length,
     maxShareSize: cfg.maxShareSize,
     videoOnlyGroups: cfg.videoOnlyGroups.length,
     done: Object.keys(cfg.done).length,
@@ -737,6 +1068,21 @@ function setConfig(body) {
   if (body.tvDays != null) cfg.tvDays = Number(body.tvDays) || 0;            // 电视剧上传/更新日期窗口天数，0=不限
   if (body.autoRename != null) cfg.autoRename = body.autoRename === true;    // 转存后自动规范化命名
   if (body.stockDedup != null) cfg.stockDedup = body.stockDedup === true;     // 存量去重开关
+  if (body.dailySummary != null && typeof body.dailySummary === 'object') {
+    const d = body.dailySummary;
+    if (d.enabled != null) cfg.dailySummary.enabled = d.enabled === true;
+    if (d.hour != null) cfg.dailySummary.hour = Math.min(23, Math.max(0, Number(d.hour) || 21));
+    if (d.atQq != null) cfg.dailySummary.atQq = String(d.atQq || '');
+    if (d.atOpenid != null) cfg.dailySummary.atOpenid = String(d.atOpenid || '');
+    if (d.lastDate != null) cfg.dailySummary.lastDate = String(d.lastDate || '');
+    if (d.sendPrivate != null) cfg.dailySummary.sendPrivate = d.sendPrivate === true;
+  }
+  if (body.ownerOpenid != null) cfg.ownerOpenid = String(body.ownerOpenid || '');   // 手动指定主人 openid（免抓私聊）
+  /* 清除指定分享码的 done 记录，允许重发重试（规则修复后可重新处理） */
+  if (Array.isArray(body.clearDone) && body.clearDone.length) {
+    body.clearDone.forEach(function (sc) { delete cfg.done[String(sc)]; });
+    log('info', '已清除 done 记录：' + body.clearDone.join(','), '');
+  }
   if (body.maxShareSize != null) cfg.maxShareSize = Number(body.maxShareSize) || 0;   // 0 = 不限
   if (body.on != null) cfg.on = body.on === true;
   save();
@@ -755,8 +1101,11 @@ function start() {
   load();
   if (cfg.on) connect();
   setInterval(function () { flushNotify().catch(function () {}); }, 60000);   // 每分钟看一眼：有事件且距上次推送 ≥3 分钟就发
+  /* 每日汇总：每 10 分钟检查一次是否到点（默认21点），当天只发一次 */
+  setInterval(function () { maybeDailySummary().catch(function () {}); }, 10 * 60000);
+  setTimeout(function () { maybeDailySummary().catch(function () {}); }, 60000);  // 启动1分钟后也查一次
   /* token 定期自刷新（2h 有效，30 分钟刷一次） */
   setInterval(function () { if (cfg.on) fetchToken().catch(function () {}); }, 30 * 60000);
 }
 
-module.exports = { start: start, status: status, setConfig: setConfig, handleNotify: handleNotify, notifyTest: notifyTest };
+module.exports = { start: start, status: status, setConfig: setConfig, handleNotify: handleNotify, notifyTest: notifyTest, sendDailySummary: sendDailySummary, buildDailySummary: buildDailySummary };
