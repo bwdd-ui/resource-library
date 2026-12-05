@@ -19,6 +19,7 @@ const https = require('https');
 const http = require('http');
 const WebSocket = require('ws');
 const L115 = require('./lib115');
+const LYK = require('./libyingku');   // 影库求片：群友@机器人+剧名 → 查影库反馈链接（只查不转存）
 
 const DATA_DIR = process.env.SYNC_DIR || path.join(__dirname, 'server-data');
 const CFG_FILE = path.join(DATA_DIR, 'qqbot.json');
@@ -38,6 +39,7 @@ let retryDelay = 3000;
 let connected = false;
 let msgSeq = {};
 let otherDriveTip = {};
+let askTip = {};              // 群友@求片限速（同群20秒一次）
 let recent = new Map();
 let queue = Promise.resolve();
 
@@ -54,6 +56,8 @@ function load() {
   cfg.done = cfg.done || {};
   cfg.log = cfg.log || [];
   cfg.activeGroups = cfg.activeGroups || {};   // 记住发过消息的群 openid（主动汇报目标）
+  cfg.pushGroup = String(cfg.pushGroup || ''); // 主动汇报固定目标群 openid（用户指定群548386167）
+  cfg.askGroup = String(cfg.askGroup || '830DB2426CA4CCAE906AAC6AFAB3BEDB'); // 求片反馈目标群 openid（群1136289741）
   cfg.skipIso = cfg.skipIso !== false;         // 转存时剔除 ISO 原盘（默认开，false 关闭）
   cfg.skipTs = cfg.skipTs !== false;           // 转存时剔除 .ts 视频流文件（默认开，false 关闭）
   cfg.skipNoTitle = cfg.skipNoTitle !== false; // 文件名全部不含影视名称的分享整体跳过（默认开，false 关闭）
@@ -399,6 +403,15 @@ function boldNums(s) {
     .replace(/(\d+)\s*(个|集|天)/g, '**$1** $2');
 }
 
+/* 体积字符串 → 字节数（用于按大小排序）。解析不出返回 0（视为未知，排序时靠后）。 */
+function sizeToBytes(s) {
+  const m = String(s || '').match(/([\d.]+)\s*(B|KB|MB|GB|TB)/i);
+  if (!m) return 0;
+  const n = parseFloat(m[1]) || 0;
+  const u = m[2].toUpperCase();
+  return n * ({ B: 1, KB: 1024, MB: 1024 ** 2, GB: 1024 ** 3, TB: 1024 ** 4 }[u] || 0);
+}
+
 /* Markdown 回执：解决纯文本太长排版乱。msg_type=2，2026-04 起全机器人开放、无需模板。
  * 把现有纯文本回执（✅标题 / 💾信息 / 🗑✂️📉📅🏷剔除 / ↳明细）包装成 Markdown：
  *   首行做二级标题，明细行做列表，段落间空行保留。按 1500 字符分片，msg_seq 递增。 */
@@ -519,7 +532,7 @@ let lastPush = 0;
 let flushing = false;
 
 function handleNotify(type, data) {
-  if (type === 'magnet' || type === 'offline_done' || type === 'offline_degraded' || type === 'offline_giveup') {
+  if (type === 'magnet' || type === 'offline_done' || type === 'offline_degraded' || type === 'offline_giveup' || type === 'release_skip') {
     notifyBuf.push({ type: type, data: data || {}, at: Date.now() });
     if (notifyBuf.length > 200) notifyBuf = notifyBuf.slice(-200);
     log('info', '事件入队 ' + type + '（缓冲 ' + notifyBuf.length + ' 条）', String((data || {}).title || '').slice(0, 30));
@@ -534,28 +547,158 @@ function brief(arr, max) {
   return s;
 }
 
-function fmtNotify(list) {
+function fmtNotify(list, mode) {
+  // mode='magnet' 只输出新磁力链接（发旧群1136289741）；mode='status' 只输出离线状态（发新群548386167）；缺省全输出
   const m = [], d = [], g = [], v = [], rs = [];
   (list || []).forEach(function (n) {
     const dt = n.data || {};
     const title = String(dt.title || '').slice(0, 50);
     const nm = String(dt.name || '').replace(/^【[^】]*】/, '').slice(0, 45);
-    if (n.type === 'magnet') m.push('📥 ' + (title || nm) + (nm && nm !== title ? ' · ' + nm : ''));
+    if (n.type === 'magnet') {
+      let s = '📥 ' + (title || nm) + (nm && nm !== title ? ' · ' + nm : '');
+      if (dt.link) s += '\n🔗 ' + String(dt.link);   // 磁力链接推送到群
+      m.push(s);
+    }
     else if (n.type === 'offline_done') d.push('✅ ' + (title || nm) + (nm && nm !== title ? ' · ' + nm : ''));
     else if (n.type === 'offline_degraded') g.push('⇄ ' + title + ' ' + String(dt.reason || '离线失败/超时') + '，已换备选重试（第 ' + (dt.round || 1) + ' 轮）');
     else if (n.type === 'offline_giveup') v.push('❌ ' + title + '（' + String(dt.reason || '备选已全部尝试') + '）');
     else if (n.type === 'release_skip') rs.push('🗓 ' + title + '（上映 ' + String(dt.date || '?') + '，' + (dt.ageDays != null ? dt.ageDays + '天前' : '超' + (dt.window || 365) + '天') + '，不离线）');
   });
   const parts = [];
-  if (m.length) parts.push('📥 已提交 115 离线 ' + m.length + ' 个：\n' + brief(m, 5));
-  if (d.length) parts.push('✅ 离线完成 ' + d.length + ' 个：\n' + brief(d, 5));
-  if (g.length) parts.push('⇄ 离线换源 ' + g.length + ' 个：\n' + brief(g, 5));
-  if (v.length) parts.push('❌ 换源放弃 ' + v.length + ' 个：\n' + brief(v, 5));
-  if (rs.length) parts.push('🗓 上映超期跳过 ' + rs.length + ' 个：\n' + brief(rs, 5));
+  // 磁力链接单独列，不受 brief 截断（用户要的就是磁力链接本身）
+  if (mode !== 'status' && m.length) {
+    const mLines = m.slice(0, 6).map(function (x) { return x; });
+    parts.push('📥 新磁力 ' + m.length + ' 个：\n' + mLines.join('\n') + (m.length > 6 ? '\n…等共 ' + m.length + ' 个' : ''));
+  }
+  if (mode !== 'magnet') {
+    if (d.length) parts.push('✅ 离线完成 ' + d.length + ' 个：\n' + brief(d, 5));
+    if (g.length) parts.push('⇄ 离线换源 ' + g.length + ' 个：\n' + brief(g, 5));
+    if (v.length) parts.push('❌ 换源放弃 ' + v.length + ' 个：\n' + brief(v, 5));
+    if (rs.length) parts.push('🗓 上映超期跳过 ' + rs.length + ' 个：\n' + brief(rs, 5));
+  }
   return parts.join('\n\n');
 }
 
+/* 定时撤回：求片反馈发出后 90 秒自动撤回（QQ 官方 DELETE /v2/groups/{gid}/messages/{mid}） */
+function scheduleRecall(gid, messageId, delayMs) {
+  if (!gid || !messageId) return;
+  setTimeout(async function () {
+    try {
+      if (!accessToken) await fetchToken().catch(function () {});
+      const path = '/v2/groups/' + encodeURIComponent(gid) + '/messages/' + encodeURIComponent(messageId);
+      let res = await raw(API + path, { method: 'DELETE', headers: { Authorization: 'QQBot ' + accessToken } });
+      if (res.status === 401 || res.status === 499) {
+        await fetchToken(true);
+        res = await raw(API + path, { method: 'DELETE', headers: { Authorization: 'QQBot ' + accessToken } });
+      }
+      if (res.status === 200 || res.status === 202) log('info', '求片反馈已自动撤回', '');
+      else log('warn', '求片反馈撤回失败 HTTP ' + res.status, '');
+    } catch (e) { log('warn', '求片反馈撤回异常：' + e.message, ''); }
+  }, delayMs || 90000);
+}
+
+/* 把群内 115 分享的转存反馈发到固定反馈群（pushGroup，如548386167），卡片式排版。
+ * 失败静默不影响主流程。 */
+/* 把长文本按条目边界（\n\n 或 \n）切成 ≤maxChars 的片段，不丢内容。
+ * 优先在段落边界切；单段超长再按行切；行仍超长才硬切。 */
+function splitByLimit(text, maxChars) {
+  const s = String(text || '');
+  if (s.length <= maxChars) return [s];
+  const parts = [];
+  let buf = '';
+  // 按段落切（保留分组标题 ### 与条目的完整性）
+  const paras = s.split(/\n\n/);
+  for (const para of paras) {
+    const candidate = buf ? buf + '\n\n' + para : para;
+    if (candidate.length <= maxChars) { buf = candidate; continue; }
+    if (buf) { parts.push(buf); buf = ''; }
+    // 单段超长 → 按行切
+    if (para.length > maxChars) {
+      let lineBuf = '';
+      for (const line of para.split('\n')) {
+        const lc = lineBuf ? lineBuf + '\n' + line : line;
+        if (lc.length <= maxChars) lineBuf = lc;
+        else { if (lineBuf) parts.push(lineBuf); lineBuf = line.slice(0, maxChars); }
+      }
+      if (lineBuf) buf = lineBuf;
+    } else buf = para;
+  }
+  if (buf) parts.push(buf);
+  return parts;
+}
+
+/* 发送一条卡片（带 token 重试 + 可选撤回），返回 message_id */
+async function sendCardOnce(card, gid, recallMs) {
+  const path = '/v2/groups/' + encodeURIComponent(gid) + '/messages';
+  const body = JSON.stringify({ msg_type: 2, markdown: { content: card } });
+  let res = await raw(API + path, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'QQBot ' + accessToken }, body: body });
+  if (res.status === 401 || res.status === 499) {
+    await fetchToken(true);
+    res = await raw(API + path, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'QQBot ' + accessToken }, body: body });
+  }
+  if (res.status === 200 || res.status === 202) {
+    let sentId = '';
+    try { sentId = JSON.parse(res.text).id || ''; } catch (e) {}
+    if (recallMs) scheduleRecall(gid, sentId, recallMs);
+    return { ok: true, id: sentId };
+  }
+  return { ok: false, status: res.status };
+}
+
+async function mirrorToPushGroup(msg, title, footer, plain, targetGroup, isRawCard, recallMs) {
+  const gid = targetGroup || cfg.pushGroup;
+  if (!gid || !msg) return;
+  try {
+    await fetchToken().catch(function () {});
+    const fullMsg = String(msg);
+    let cards = [];
+    if (isRawCard) {
+      // 完整 Markdown 卡片：按长度分片，每片带标题（第2片起标注「续」）
+      const MAX = 2800;   // 留余量，QQ markdown 单条上限约 4000
+      const head = String(title || '🎬 求片反馈');
+      const rawMsg = fullMsg;
+      // 从正文里剥离首行标题（如果调用方已带），避免重复
+      const bodyStart = rawMsg.indexOf('\n');
+      const bodyPart = bodyStart >= 0 ? rawMsg.slice(bodyStart + 1).replace(/^\n+/, '') : rawMsg;
+      const chunks = splitByLimit(bodyPart, MAX - 30);
+      chunks.forEach(function (ch, i) {
+        cards.push('## ' + head + (chunks.length > 1 ? '（' + (i + 1) + '/' + chunks.length + '）' : '') + '\n\n' + ch);
+      });
+    } else if (plain) {
+      // 求片反馈文本：卡片式（## 大标题 + 分组 + 连续引用块 >）
+      const out = [];
+      let prevQuote = false;
+      fullMsg.split('\n').forEach(function (l) {
+        const s = l.replace(/\s+$/, '');
+        if (s.trim() === '') {
+          if (prevQuote) { out.push('>'); prevQuote = true; }
+          return;
+        }
+        if (s.indexOf('### ') === 0) { out.push(s); prevQuote = false; return; }
+        out.push('> ' + s); prevQuote = true;
+      });
+      while (out.length && out[out.length - 1] === '>') out.pop();
+      cards.push('## ' + (title || '🎬 求片反馈') + '\n\n' + out.join('\n'));
+    } else {
+      // 转存反馈：卡片式（## 标题 + 正文转引用 >）
+      const bodyLines = fullMsg.split('\n').map(function (l) { return l.trim() ? '> ' + l : ''; });
+      cards.push('## ' + (title || '📡 转存反馈') + '\n\n' + bodyLines.join('\n') + (footer ? '\n\n***\n' + footer : ''));
+    }
+    // 逐片发送（间隔 800ms，防频控）
+    let sent = 0, failed = 0;
+    for (let i = 0; i < cards.length; i++) {
+      const r = await sendCardOnce(cards[i], gid, recallMs);
+      if (r.ok) sent++; else { failed++; log('warn', '反馈分片 ' + (i + 1) + '/' + cards.length + ' 发送失败 HTTP ' + r.status, ''); }
+      if (i < cards.length - 1) await new Promise(function (res) { setTimeout(res, 800); });
+    }
+    log('info', '反馈已发送 → 群 ' + String(gid).slice(0, 12) + ' | ' + sent + '/' + cards.length + ' 片 | 标题：' + (title || '转存反馈') + (recallMs ? ' | ' + (recallMs / 1000) + 's后撤回' : ''), '');
+  } catch (e) { log('warn', '反馈卡片异常：' + e.message, ''); }
+}
+
 function pushTargets() {
+  // 主动汇报固定目标群（用户指定：转存状态/磁力反馈发到群548386167）。
+  // 用独立配置 pushGroup，不影响 cfg.groups（消息接收白名单）。
+  if (cfg.pushGroup) return [cfg.pushGroup];
   if (cfg.groups && cfg.groups.length) return cfg.groups.slice();
   const now = Date.now();
   return Object.keys(cfg.activeGroups).filter(function (g) { return now - cfg.activeGroups[g] < 7 * 86400000; });
@@ -591,8 +734,8 @@ async function pushPrivate(content, openid) {
   }
 }
 
-async function pushToGroups(content) {
-  const targets = pushTargets();
+async function pushToGroups(content, targetOverride) {
+  const targets = targetOverride || pushTargets();   // 可指定目标群（磁力→旧群，状态→新群）
   if (!targets.length) {
     log('info', '主动汇报未发送：还没有记住的群（群友在群里发条消息即可）', String(content).slice(0, 60));
     return { sent: 0, reason: 'no_group' };
@@ -631,12 +774,25 @@ async function flushNotify() {
   try {
     if (!cfg.appId || !cfg.secret || !cfg.on) return;
     await fetchToken().catch(function () {});
-    const text = fmtNotify(buf);
-    if (!text) return;
-    const r = await pushToGroups(text);
+    // 分流：磁力链接→旧群1136289741；离线状态→新群548386167（pushGroup）
+    const magnetList = buf.filter(function (n) { return n.type === 'magnet'; });
+    const statusList = buf.filter(function (n) { return n.type !== 'magnet'; });
+    let anySent = 0;
+    const oldGroup = '830DB2426CA4CCAE906AAC6AFAB3BEDB';   // 群1136289741
+    const magnetText = fmtNotify(magnetList, 'magnet');
+    if (magnetText) {
+      const r1 = await pushToGroups(magnetText, [oldGroup]);
+      anySent += r1.sent || 0;
+      log('info', '磁力链接已推送到群1136289741（' + magnetList.length + ' 条）', magnetText.slice(0, 60));
+    }
+    const statusText = fmtNotify(statusList, 'status');
+    if (statusText) {
+      const r2 = await pushToGroups(statusText);   // 走 pushTargets → pushGroup(548386167)
+      anySent += r2.sent || 0;
+      log('info', '离线状态已推送到反馈群548386167（' + statusList.length + ' 条）', statusText.slice(0, 60));
+    }
     lastPush = Date.now();
-    if (r.sent) log('info', '已推送主动汇报（' + buf.length + ' 条事件 → ' + r.sent + ' 个群）', text.slice(0, 100));
-    else if (r.reason !== 'no_group') notifyBuf = buf.concat(notifyBuf);   // 发送失败：放回缓冲下轮重试
+    if (!anySent && magnetList.length + statusList.length) notifyBuf = buf.concat(notifyBuf);   // 全失败：放回缓冲重试
   } catch (e) {
     log('error', 'flushNotify 异常：' + e.message);
     notifyBuf = buf.concat(notifyBuf);
@@ -773,9 +929,14 @@ async function maybeDailySummary() {
 async function onMessage(type, d) {
   const isGroup = type !== 'C2C_MESSAGE_CREATE';
   const isBulk = type === 'GROUP_MESSAGE_CREATE';   // 全量群消息（平台开启「接收所有消息」后），无需 @
+  /* 调试：记录所有入站消息的类型、发送者、原始内容（排查求片反馈来源） */
+  const dbgAuthor = (d.author && (d.author.member_openid || d.author.user_openid || d.author.nickname)) || '';
+  log('debug', '入站 ' + type + ' from=' + String(dbgAuthor).slice(0, 16) + ' content=' + JSON.stringify(String(d.content || '').slice(0, 80)), String(d.group_openid || '').slice(0, 10));
   const msgId = String(d.id || '');
   const chatId = isGroup ? String(d.group_openid || '') : String(d.user_openid || (d.author && d.author.user_openid) || '');
-  const text = String(d.content || '').replace(/<@!?\d+>/g, '').trim();
+  const rawContent = String(d.content || '');
+  const atBot = /<@!?[0-9a-fA-F]{8,}>/.test(rawContent) || /<@!?\d+>/.test(rawContent);  // 是否 @了机器人（openid 为十六进制）
+  const text = rawContent.replace(/<@!?[0-9a-fA-F]+>/g, '').replace(/<@!?\d+>/g, '').trim();
 
   /* 记录群成员 member_openid（官方 API 的 @ 只能用 openid，不能用 QQ 号）。
    * 让需要被 @ 的人（如 153272457）先在群里发一条消息，这里就会记下它的 openid，
@@ -785,6 +946,13 @@ async function onMessage(type, d) {
     if (mo) {
       cfg.memberOpenids = cfg.memberOpenids || {};
       cfg.memberOpenids[mo] = Date.now();
+      /* 记录昵称/QQ号（若事件下发）→ 便于按名字锁定要 @ 的人（如资源机器人「无声」） */
+      const nick = String(d.author.nickname || d.author.nick || d.author.name || '');
+      const qq = String(d.author.user_id || d.author.qq || '');
+      if (nick || qq) {
+        cfg.memberInfo = cfg.memberInfo || {};
+        cfg.memberInfo[mo] = { nick: nick, qq: qq, at: Date.now() };
+      }
     }
   }
   /* 捕获私聊（主人）openid：官方机器人私聊也要 openid，主人发一条私聊即可记下，
@@ -798,10 +966,24 @@ async function onMessage(type, d) {
     }
   }
 
-  /* 空文本探针：卡片/富媒体消息在官方 API 下 content 通常为空——记录特征字段辅助判断能否解析出链接 */
-  if (!text && (d.attachments || d.content === '')) {
-    log('info', '收到空文本消息（疑似卡片/富媒体）type=' + type + ' attach=' + (d.attachments ? d.attachments.length : 0) + ' keys=' + Object.keys(d).join(','),
-      String(JSON.stringify(d.attachments || '')).slice(0, 100));
+  /* 空文本探针：记录完整消息结构（卡片/合并转发/图片附件），用于定位链接藏在哪个字段。
+   * 记录全部字段名 + 关键字段内容（url/content/attachments），脱敏掉 author 等无关项。 */
+  if (!text) {
+    const probe = {
+      type: type,
+      keys: Object.keys(d),
+      content: d.content,
+      message_type: d.message_type,
+      attachments: (d.attachments || []).map(function (a) {
+        return { content_type: a.content_type, filename: a.filename, url: a.url, size: a.size, width: a.width, height: a.height,
+                 // 保留所有可能的 URL 字段
+                 http_url: a.http_url, file_url: a.file_url };
+      })
+    };
+    // 也记录其他可能含卡片数据的字段
+    ['ark', 'embed', 'message_scene', 'message_ext'].forEach(function (k) { if (d[k] != null) probe[k] = d[k]; });
+    log('info', '收到空文本/富媒体消息（完整结构探针）type=' + type + ' attach=' + (d.attachments ? d.attachments.length : 0),
+      JSON.stringify(probe).slice(0, 2000));
   }
 
   if (msgId) {
@@ -831,14 +1013,157 @@ async function onMessage(type, d) {
       otherDriveTip = otherDriveTip || {};
       if (!otherDriveTip[key] || now - otherDriveTip[key] > 60000) {
         otherDriveTip[key] = now;
-        if (msgId) await reply(chatId, isGroup, msgId, 'ℹ️ 检测到非 115 网盘的分享链接（如百度/夸克/阿里云盘），本机器人只支持 115 分享链接的自动转存，该链接已忽略。');
+        await mirrorToPushGroup('ℹ️ 检测到非 115 网盘的分享链接（如百度/夸克/阿里云盘），本机器人只支持 115 分享链接的自动转存，该链接已忽略。');
       }
       return;
     }
-    if (isBulk) return;                                  // 全量群消息：没有链接一律静默
-    /* 被 @ 但没有链接：给一句使用提示 */
-    if (text && !/^帮助$|^用法$|^菜单$/.test(text)) return;
-    await reply(chatId, isGroup, msgId, '发送 115 分享链接（可带密码），我会自动转存到「待归档」文件夹。');
+    if (isBulk && !atBot) return;                        // 全量群消息：没链接且没@机器人 → 静默
+    /* 被 @ 但没有链接：把文本当剧名 → 查影库反馈真链接（只反馈不转存）。
+     * 帮助/用法/菜单等保留原提示。求片限速：同群 20 秒内只处理一次，防刷屏。 */
+    if (text && !/^帮助$|^用法$|^菜单$/.test(text)) {
+      // 反馈/吐槽句识别：含"链接/无效/失效/分享的/全是"等词且文本较长 → 不是求片，忽略
+      // 避免把"XX分享的是YY链接 全是无效链接"这类吐槽误当剧名求片
+      const feedbackish = /链接|无效|失效|分享的|全是|不能用|打不开|过期|骗人|垃圾/.test(text);
+      if (feedbackish && text.length > 15) {
+        log('debug', '疑似反馈/吐槽，跳过求片：' + String(text).slice(0, 40), '');
+        return;
+      }
+      const name = text.replace(/^(精确搜索|搜索|求片|找)\s*/i, '').trim().slice(0, 40);
+      if (name.length >= 2) {
+        // 无限速：群友@求片立即反馈（反馈只发新群，不在原群刷屏）
+        log('info', '求片查询: ' + name, isGroup ? '群消息' : '私聊');
+        // 求片：不套任何规则，影库里有什么就提供什么（宽松匹配 + 全部版本）
+        const info = await LYK.lookupLinks(name, {});
+        const netdisk = [];    // 网盘类资源
+        const magnets = [];    // 磁力类资源
+
+        if (info && info.found && info.url) {
+          const resList = info.resources || [{
+            film: String(info.item && info.item.title || name), year: info.item && info.item.year || '',
+            url: info.url, pin: info.pin, provider: info.provider, size: info.size,
+            resolution: info.resolution, expiry: info.expiry
+          }];
+          resList.forEach(function (x) {
+            netdisk.push({
+              title: (x.film || name) + (x.year ? '（' + x.year + '）' : ''),
+              // 115 链接不重复标"115 网盘"；非115（夸克/百度等）才标来源，便于识别
+              meta: [(/115/i.test(String(x.provider || '')) ? '' : x.provider), x.resolution, x.size].filter(Boolean).join(' · '),
+              size: x.size, url: x.url, pin: x.pin,
+              extra: [x.title ? String(x.title).slice(0, 28) : ''].filter(Boolean).join('\n')
+            });
+          });
+        }
+        // 扩充源：不太灵站点磁力
+        try {
+          const mgs = await L115.searchMagnets(name, 1000);   // 取全部磁力（limit 1000，实际以网站数量为准）
+          mgs.forEach(function (m) {
+            magnets.push({
+              title: m.name,
+              meta: [m.definition, m.size].filter(Boolean).join(' · '),
+              size: m.size, url: m.magnet, pin: '', extra: '', date: m.date || ''
+            });
+          });
+        } catch (e) { /* 磁力补充失败静默 */ }
+
+        // 扩充源：不太灵站点网盘链接（115/夸克/光鸭/迅雷等，全部取）
+        try {
+          const nets = await L115.searchNetdisks(name);
+          nets.filter(function (x) { return /115/i.test(x.type || x.label); }).forEach(function (x) {   // 只显示115网盘链接
+            netdisk.push({
+              title: x.name,
+              meta: x.label,
+              size: '', url: x.url, pin: x.pin, extra: ''
+            });
+          });
+        } catch (e) { /* 网盘补充失败静默 */ }
+
+        // 补充源2：本地Excel索引（Grab4K + LGNB 合集）
+        try {
+          const locals = LYK.lookupLocalIndex(name, 30);   // 本地库多取
+          locals.forEach(function (x) {
+            netdisk.push({
+              title: name,
+              meta: '',                                   // 不显示来源分类（Grab4K 电影区等），已是115链接无需标注
+              size: '', url: x.url, pin: x.pin, extra: ''
+            });
+          });
+        } catch (e) { /* 本地索引失败静默 */ }
+
+        // 补充源3：电影大包索引（104个大包/4.2万作品目录）
+        try {
+          const pkgs = LYK.lookupPkgIndex(name, 10);   // 大包多取
+          pkgs.forEach(function (x) {
+            netdisk.push({
+              title: name,
+              meta: '大包：' + String(x.pkg || '').slice(0, 30),   // 已是115链接，不再重复"115 网盘"
+              size: '', url: x.url, pin: x.pin, extra: ''
+            });
+          });
+        } catch (e) { /* 大包索引失败静默 */ }
+
+        // 网盘按大小升序（大小未知排最后）；磁力按网站更新时间降序（最新在前，对应集数更新顺序）
+        const bySize = function (a, b) {
+          const sa = sizeToBytes(a.size), sb = sizeToBytes(b.size);
+          if (!sa && !sb) return 0;
+          if (!sa) return 1;      // 未知大小排后面
+          if (!sb) return -1;
+          return sa - sb;
+        };
+        const byDate = function (a, b) {
+          return String(b.date || '').localeCompare(String(a.date || ''));   // 更新时间降序
+        };
+        netdisk.sort(bySize);
+        magnets.sort(byDate);
+
+        // 求片反馈：按「网盘/磁力」分类（网盘大小升序、磁力更新时间降序），带序号，合并成一条卡片
+        const askGroup = cfg.askGroup || '830DB2426CA4CCAE906AAC6AFAB3BEDB';
+        const groups = [];
+        if (netdisk.length) {
+          groups.push({ label: '### 📦 网盘链接 · ' + netdisk.length + ' 个', items: netdisk, type: 'netdisk' });
+        }
+        if (magnets.length) {
+          groups.push({ label: '### 🧲 磁力链接 · ' + magnets.length + ' 个', items: magnets, type: 'magnet' });
+        }
+        if (groups.length) {
+          let seq = 0;
+          // 统一走「连续引用块」样式（图2）：所有条目都进引用块，竖线贯穿整卡
+          const blocks = groups.map(function (g) {
+            const isMagnet = g.type === 'magnet';
+            const items = g.items.map(function (it) {
+              seq++;
+              const lines = [];
+              // 磁力资源名加粗；网盘资源名普通（加粗在引用块内 QQ 不渲染，但写上无害）
+              lines.push((isMagnet ? '**' + seq + '. ' + it.title + '**' : seq + '. ' + it.title));
+              if (it.meta) lines.push(it.meta);
+              // 提取码拼进链接（?password=xxx），不再单列提取码行
+              let u = String(it.url || '');
+              if (it.pin && !/[?&]password=/i.test(u)) {
+                u += (u.indexOf('?') >= 0 ? '&' : '?') + 'password=' + encodeURIComponent(it.pin);
+              }
+              if (u) lines.push((isMagnet ? '🧲 ' : '') + u);
+              if (it.extra) lines.push(it.extra);
+              return lines.join('\n');
+            });
+            return g.label + '\n\n' + items.join('\n\n');
+          }).join('\n\n');
+          // 整体转连续引用块：空行用「>」保持竖线不断
+          const out = [];
+          let prevQuote = false;
+          blocks.split('\n').forEach(function (l) {
+            if (l.trim() === '') { if (prevQuote) { out.push('>'); prevQuote = true; } return; }
+            if (l.indexOf('### ') === 0) { out.push(l); prevQuote = false; return; }
+            out.push('> ' + l); prevQuote = true;
+          });
+          while (out.length && out[out.length - 1] === '>') out.pop();
+          const card = '## 🎬 求片反馈\n\n' + out.join('\n');
+          mirrorToPushGroup(card, null, null, true, askGroup, true, 90000);   // 求片反馈90秒后自动撤回
+        } else {
+          mirrorToPushGroup('📚 未找到《' + name + '》的资源', '🎬 求片反馈', null, true, askGroup, false, 90000);   // 90秒后撤回
+        }
+      }
+      return;
+    }
+    await mirrorToPushGroup('发送 115 分享链接（可带密码），我会自动转存到「待归档」文件夹；或 @我 + 剧名求片。');
     return;
   }
 
@@ -854,7 +1179,7 @@ async function onMessage(type, d) {
   if (pending.length) { pruneDone(); save(); }
   const skipped = links.length - pending.length;
   if (!pending.length) {
-    await reply(chatId, isGroup, msgId, '⏭️ 这条消息里的 ' + links.length + ' 个分享之前都已转存过。');
+    await mirrorToPushGroup('⏭️ 这条消息里的 ' + links.length + ' 个分享之前都已转存过。');
     return;
   }
   log('info', '收到 ' + pending.length + ' 个 115 分享' + (skipped ? '（跳过已存 ' + skipped + ' 个）' : '') + (pending.some(function (l) { return l.receive_code; }) ? '（带密码）' : ''), isGroup ? '群消息' : '私聊');
@@ -872,7 +1197,7 @@ async function onMessage(type, d) {
         if (t > 0) {
           if (!hitThrottle) {
             hitThrottle = true;
-            await reply(chatId, isGroup, msgId, '⏳ 115 临时限流，正在自动重试（最长约 20 分钟），完成后我会回复结果。');
+            await mirrorToPushGroup('⏳ 115 临时限流，正在自动重试（最长约 20 分钟），完成后我会回复结果。');
           }
           log('warn', '115 限流，' + waits[t - 1] + 's 后自动重试（第 ' + t + '/' + waits.length + ' 次）', lk.share_code);
           await new Promise(function (rr) { setTimeout(rr, waits[t - 1] * 1000); });
@@ -990,7 +1315,8 @@ async function onMessage(type, d) {
       if (skipped && !forceIso) msg += '\n\n⏭️ 之前已转存 ' + skipped + ' 个，跳过';
       if (failList.length) msg += '\n\n' + failList.join('\n\n');
       if (msg.length > 7000) msg = msg.slice(0, 7000) + '\n…（内容过长已截断）';   /* Markdown 5 片 × 1500 容量 */
-      await replyMd(chatId, isGroup, msgId, msg);   // 转存回执走 Markdown，排版清爽
+      // 转存状态反馈只发到反馈群548386167（原群不回执，按用户要求）
+      await mirrorToPushGroup(msg);
     } else if (skipList.length) {
       /* 提示语按实际剔除原因动态生成——不再一律说"想收原盘带要ISO"（TS/年份/存量等场景会误导） */
       let tip = '';
@@ -1012,11 +1338,12 @@ async function onMessage(type, d) {
       if (tip) msg += '\n\n' + tip;
       if (skipped && !forceIso) msg += '\n\n之前已转存 ' + skipped + ' 个，跳过';
       if (failList.length) msg += '\n\n' + failList.join('\n\n');
-      await replyMd(chatId, isGroup, msgId, msg);
+      // 转存状态反馈只发到反馈群548386167（原群不回执）
+      await mirrorToPushGroup(msg);
     } else if (failList.length && failList.every(function (f) { return /HTTP 40[35]/.test(f); })) {
-      await reply(chatId, isGroup, msgId, '❌ 转存失败：115 限流较久未解除（已自动重试 4 次）。稍后把链接再发一次即可，我会重新处理。');
+      await mirrorToPushGroup('❌ 转存失败：115 限流较久未解除（已自动重试 4 次）。稍后把链接再发一次即可，我会重新处理。');
     } else {
-      await reply(chatId, isGroup, msgId, '❌ 转存失败：' + failList.join('\n').slice(0, 200));
+      await mirrorToPushGroup('❌ 转存失败：' + failList.join('\n').slice(0, 200));
     }
   });
   await queue;
@@ -1108,4 +1435,4 @@ function start() {
   setInterval(function () { if (cfg.on) fetchToken().catch(function () {}); }, 30 * 60000);
 }
 
-module.exports = { start: start, status: status, setConfig: setConfig, handleNotify: handleNotify, notifyTest: notifyTest, sendDailySummary: sendDailySummary, buildDailySummary: buildDailySummary };
+module.exports = { start: start, status: status, setConfig: setConfig, handleNotify: handleNotify, notifyTest: notifyTest, flushNotify: flushNotify, fmtNotify: fmtNotify, sendDailySummary: sendDailySummary, buildDailySummary: buildDailySummary };

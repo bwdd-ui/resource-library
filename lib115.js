@@ -41,6 +41,50 @@ let running = false;
  * 转存时逐文件比对：命中的集数跳过（库里已有），未命中的新集数放行。
  * 懒加载：首次调用时才读盘，避免启动开销。 */
 const STOCK_FILE = path.join(DATA_DIR, 'stock-fingerprints.json');
+/* 片级存量（来自115目录树）：判断「这部片是否已在网盘」——用于去重优先规则：
+ * 库里已有的片 → 正常执行365天时间窗；库里没有的新片 → 豁免365天时间窗。
+ * 只存归一化片名，不存年份，判断更宽松（宁可当已有，不轻易豁免）。 */
+const FILM_STOCK_FILE = path.join(DATA_DIR, '115片级存量.json');
+let filmStock = null;
+function loadFilmStock() {
+  if (filmStock) return filmStock;
+  filmStock = new Set();
+  try {
+    const arr = JSON.parse(fs.readFileSync(FILM_STOCK_FILE, 'utf8'));
+    (arr || []).forEach(function (x) { if (x && x.t) filmStock.add(String(x.t).toLowerCase()); });
+  } catch (e) { filmStock = new Set(); }
+  return filmStock;
+}
+/* 判断分享标题里的片名是否在115存量里（片级）。
+ * 归一化：去技术标记/年份/集号/括号，只留片名主体，与片级存量集合比对。
+ * 命中（库里已有这部片）→ 返回 true（正常执行365天）；未命中 → false（豁免365天）。
+ * 取不到片名时保守返回 true（当已有，不轻易豁免）。 */
+function isFilmInStock(title) {
+  const set = loadFilmStock();
+  if (!set.size) return true;   // 存量库没加载成功 → 保守不豁免
+  let base = String(title || '').split('/').pop().trim();
+  // 先删方括号/书名号及其「内容」（字幕组/网站标记如[BBTTBA.COM]【独家】《...》），不是只删括号字符
+  base = base.replace(/\[[^\]]*\]/g, ' ').replace(/【[^】]*】/g, ' ').replace(/《[^》]*》/g, ' ')
+             .replace(/\([^)]*\)/g, ' ').replace(/（[^）]*）/g, ' ').replace(/\{[^}]*\}/g, ' ');
+  base = base.replace(/\b(19[6-9]\d|20[0-4]\d)\b/g, ' ');
+  base = base.replace(/\bS\d{1,2}\s*E\d{1,3}\b/gi, ' ');
+  base = base.replace(/第\s*\d+\s*[集话期季部]/g, ' ');
+  base = base.replace(/全\s*\d+\s*[集期]/g, ' ');          // 全30集
+  base = base.replace(/\b(2160|1080|720|480)p\b/gi, ' ');  // 分辨率
+  base = base.replace(/\b\d+fps\b/gi, ' ');
+  const norm = base.replace(/[\s._\-—·,，:：;；!！?？'"“”]+/g, '').toLowerCase();
+  if (!norm) return true;
+  if (set.has(norm)) return true;
+  // 片名互相包含（容忍副标题/季差异）：仅在片名足够长时判断，避免单字误命中
+  if (norm.length >= 4) {
+    const probe = norm.slice(0, 8);
+    for (const v of set) {
+      if (v.length >= 4 && (v.indexOf(probe) === 0 || probe.indexOf(v) === 0)) return true;
+    }
+  }
+  return false;
+}
+
 let stockSet = null;
 function loadStock() {
   if (stockSet) return stockSet;
@@ -339,6 +383,94 @@ async function siteApiGated(pathname) {
   return j;
 }
 
+/* 求片补充源：搜索"不太灵"站点 → 取详情种子 → 拿磁力链接（不提交离线）。
+ * 供群友@求片时，影库没收录也能提供磁力。返回 [{name, magnet, size, definition}]。 */
+async function searchMagnets(keyword, limit) {
+  limit = limit || 8;
+  const out = [];
+  try {
+    const j = await siteApiGated('/prod/api/v1/getVideoList?sb=' + encodeURIComponent(String(keyword).trim()) + '&sk=all&page=1&limit=10');
+    const rows = (j && j.data && (j.data.data || j.data.list)) || [];
+    if (!rows.length) return out;
+    // 取标题最匹配的片
+    const needle = String(keyword).trim().toLowerCase();
+    let pick = rows[0];
+    for (const r of rows) {
+      const t = String(r.name || r.title || '').toLowerCase();
+      if (t === needle) { pick = r; break; }
+    }
+    const id = pick.id || pick.code;
+    if (!id) return out;
+    const dj = await siteApiGated('/prod/api/v1/getVideoDetail?id=' + encodeURIComponent(id));
+    const seeds = (dj && dj.data && dj.data.all_seeds) || [];
+    if (!seeds.length) return out;
+    // 按网站更新时间(ezt)降序、剔 ISO，取前 N 个
+    // 用户规则：磁力按更新时间排序（对应集数更新顺序），不按体积
+    const cand = seeds.filter(function (s) { return !/\.iso\b/i.test(s.zname || ''); })
+                      .sort(function (a, b) { return String(b.ezt || '').localeCompare(String(a.ezt || '')); })
+                      .slice(0, limit);
+    // 并发取磁力链接（每条约0.3s，串行223条要77s，6路并发压到~15s）
+    const pool = 6;
+    for (let i = 0; i < cand.length; i += pool) {
+      const batch = cand.slice(i, i + pool);
+      const results = await Promise.all(batch.map(async function (s) {
+        try {
+          const mj = await siteApiGated('/prod/api/v1/recordMagnetView?id=' + encodeURIComponent(s.id) + '&grant=');
+          const link = mj && mj.data && (mj.data.zlink || mj.data.link);
+          if (link && /^magnet:/i.test(link)) {
+            return { name: String(s.zname || pick.name || keyword).slice(0, 60), magnet: link, size: String(s.zsize || ''), definition: String(s.definition_group || ''), date: String(s.ezt || '') };
+          }
+        } catch (e) { /* 单个磁力失败不影响其他 */ }
+        return null;
+      }));
+      results.forEach(function (r) { if (r) out.push(r); });
+    }
+  } catch (e) { /* 求片补充失败静默 */ }
+  return out;
+}
+
+/* 求片补充：按片名取「不太灵」站点的网盘链接（115/夸克/光鸭/迅雷/百度等）
+ * 与 searchMagnets 共用鉴权，从 getVideoDetail 的 movies_online_seed 提取，全部返回不截断。
+ * 返回 [{name, type, label, url, pin, date}]。失败返回空数组，不影响主流程。 */
+async function searchNetdisks(keyword) {
+  const out = [];
+  const LABEL = {
+    baidu: '百度网盘', ali: '阿里网盘', aliyundrive: '阿里网盘', quark: '夸克网盘',
+    xunlei: '迅雷网盘', guangya: '光鸭云盘', '115': '115网盘', pan123: '123网盘',
+    uc: 'UC网盘', tianyi: '天翼云盘', mobile: '移动网盘'
+  };
+  try {
+    const j = await siteApiGated('/prod/api/v1/getVideoList?sb=' + encodeURIComponent(String(keyword).trim()) + '&sk=all&page=1&limit=10');
+    const rows = (j && j.data && (j.data.data || j.data.list)) || [];
+    if (!rows.length) return out;
+    const needle = String(keyword).trim().toLowerCase();
+    let pick = rows[0];
+    for (const r of rows) {
+      const t = String(r.name || r.title || '').toLowerCase();
+      if (t === needle) { pick = r; break; }
+    }
+    const id = pick.id || pick.code;
+    if (!id) return out;
+    const dj = await siteApiGated('/prod/api/v1/getVideoDetail?id=' + encodeURIComponent(id));
+    const src = (dj && dj.data && dj.data.movies_online_seed) || {};
+    for (const k of Object.keys(src)) {
+      for (const s of (src[k] || [])) {
+        const url = String(s.link || '').trim();
+        if (!url) continue;
+        out.push({
+          name: String(s.seed_name || s.name || pick.name || keyword).slice(0, 60),
+          type: String(s.type || k),
+          label: LABEL[s.type || k] || String(s.type || k),
+          url: url,
+          pin: String(s.code || '').trim(),
+          date: String(s.created_at || s.updated_at || '')
+        });
+      }
+    }
+  } catch (e) { /* 网盘补充失败静默 */ }
+  return out;
+}
+
 /* ---------------- 115 具体操作 ---------------- */
 
 function taskLists() {
@@ -379,6 +511,30 @@ async function listTargetFiles(pid) {
   if (!j || j.state !== true) return [];
   return (j.data || []).filter(function (x) { return x && x.fc === 1 && x.fid && x.n; })
     .map(function (x) { return { fid: String(x.fid), n: String(x.n), name: String(x.n) }; });
+}
+
+/* 删除 115 网盘里的文件（webapi.115.com/files/delete）。
+ * 用于磁力离线后清理非视频文件——115 离线种子会把种子里所有文件都下载，
+ * 提交时无法只选视频，只能落地后删掉 .ass/.srt/.docx/.txt 等非视频。 */
+async function deleteFiles(fids) {
+  if (!cfg.cookie || !fids || !fids.length) return { ok: 0, failed: 0 };
+  const pairs = fids.map(function (fid) { return 'file_id[]=' + encodeURIComponent(String(fid)); });
+  let ok = 0, failed = 0;
+  for (let i = 0; i < pairs.length; i += 50) {
+    const batch = pairs.slice(i, i + 50);
+    try {
+      const res = await raw('https://webapi.115.com/files/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Cookie': cfg.cookie, 'User-Agent': UA_PC, 'Referer': 'https://115.com/' },
+        body: batch.join('&')
+      });
+      let j = null; try { j = JSON.parse(res.text); } catch (e) {}
+      if (res.status === 200 && j && j.state === true) ok += Math.min(50, fids.length - i);
+      else failed += Math.min(50, fids.length - i);
+    } catch (e) { failed += Math.min(50, fids.length - i); }
+    if (i + 50 < pairs.length) await sleep(800);
+  }
+  return { ok: ok, failed: failed };
 }
 
 /* 添加离线任务：
@@ -765,10 +921,26 @@ async function saveShare(url, pid) {
    * 结果并入返回值的 yearSkipped/yearSkippedSize/yearFound 供群播报。 */
   const minYear = Number(url && typeof url === 'object' && url.minYear) || 0;
   // 动态时间窗：电影≤movieDays天、电视剧≤tvDays天（0=不启用）。用户规则默认统一365天，由 qqbot 配置传入。
+  // 【去重优先规则】库里已有的片 → 正常执行365天；库里没有的新片 → 豁免365天时间窗。
+  // 只豁免 recency 时间窗；minYear(2026)、ISO/TS/小体积/命名/去重等规则全部照常。
   const recency = {
     movieDays: Number(url && typeof url === 'object' && url.movieDays) || 0,
     tvDays: Number(url && typeof url === 'object' && url.tvDays) || 0
   };
+  let filmInStock = url && typeof url === 'object' && url.stockDedup === false ? true : isFilmInStock(walk.title);
+  if (!filmInStock && (recency.movieDays || recency.tvDays)) {
+    // 保护：库里没有也不能无条件豁免——内容年份必须 ≥ 当前年-2（近2年），
+    // 否则 1984/1989/2015 这类老片会因"库里没有"而绕过365天混进来。
+    const titleYears = contentYears(walk.title);
+    const oldestAllowed = new Date().getFullYear() - 2;
+    const maxTitleYear = titleYears.length ? Math.max.apply(null, titleYears) : 0;
+    if (maxTitleYear > 0 && maxTitleYear < oldestAllowed) {
+      filmInStock = true;   // 内容年份太老 → 不豁免，照常执行365天（会被剔）
+    } else {
+      log('info', '去重优先：库中没有《' + String(walk.title || '').slice(0, 40) + '》，豁免365天时间窗', walk.title);
+      recency.movieDays = 0; recency.tvDays = 0;
+    }
+  }
   let yearFiles = [];
   let yearFound = [];
   let recencySkipped = 0;
@@ -854,6 +1026,7 @@ async function saveShare(url, pid) {
   const voSize = voFiles.reduce(function (a, f) { return a + (f.size || 0); }, 0);
   const ret = {
     title: walk.title,
+    recencyExempt: !filmInStock,   // 去重优先：库中没有→豁免365天时间窗（供群播报）
     saved: 0,                 // 初始化：所有提前返回（全部被过滤）都为 0，避免 undefined 被误判为"转存成功"
     files: walk.files.length,
     size: walk.files.reduce(function (a, f) { return a + (f.size || 0); }, 0),
@@ -1095,11 +1268,67 @@ async function processItem(code, title) {
     if (h) { cfg.hashes[h] = Date.now(); pruneHashes(); }
     /* 登记降级观察：同集还有其他版本时，若离线失败或长时间不到 100% 自动换源 */
     if (p.grp && p.grp.length > 1) watchAdd(code, title, p.ep, h, s.zname);
-    notify('magnet', { title: title, name: s.zname, folder: cfg.folder });
+    notify('magnet', { title: title, name: s.zname, folder: cfg.folder, link: link });
     n++;
     log('add', '已提交 115 离线（' + cfg.folder + (p.grp && p.grp.length > 1 ? '，同集另有 ' + (p.grp.length - 1) + ' 个备选可自动换源' : '') + '）', title + ' · ' + (s.zname || ''));
   }
   return n;
+}
+
+/* ---------------- 待归档清理：删非视频 + 自动重命名视频 ----------------
+ * 磁力离线会把种子里所有文件都下载（ass/srt/docx/txt 等），115 提交时无法只选视频，
+ * 所以落地后定期扫描「待归档」：
+ *   1) 非视频文件（不在 VIDEO_EXT 白名单）→ 删除
+ *   2) 视频文件 → 提取关键信息规范化命名（片名.年份.SxxExx.mkv），供 symedia 刮削
+ * 只处理 115 网盘文件，本地零风险；改名用 normalize（已是规范名的会被跳过，不重复改）。
+ * cfg.cleanup = { doneFids: {fid:time}, lastRun } —— 记录已处理的 fid，避免重复删/改。 */
+async function cleanupArchive(manual) {
+  if (!cfg.cookie) return { skipped: 'no_cookie' };
+  cfg.cleanup = cfg.cleanup || {};
+  cfg.cleanup.doneFids = cfg.cleanup.doneFids || {};
+  const out = { scanned: 0, deleted: 0, renamed: 0, errs: [] };
+  try {
+    const files = await listTargetFiles(cfg.pid);
+    out.scanned = files.length;
+    // 1) 非视频文件 → 删除（只删明确不在白名单的）
+    const delFids = [];
+    for (const f of files) {
+      if (!VIDEO_EXT.test(f.n)) delFids.push(f.fid);
+    }
+    if (delFids.length) {
+      const dr = await deleteFiles(delFids);
+      out.deleted = dr.ok;
+      if (dr.failed) out.errs.push('删除失败 ' + dr.failed + ' 个');
+      log('info', '待归档清理：删除非视频 ' + dr.ok + ' 个（ass/srt/docx/txt 等）', '');
+      delFids.forEach(function (fid) { cfg.cleanup.doneFids[fid] = Date.now(); });
+    }
+    // 2) 视频文件 → 自动提取关键信息重命名（只处理本次新出现的、且尚未改过的）
+    const videos = files.filter(function (f) {
+      return VIDEO_EXT.test(f.n) && !cfg.cleanup.doneFids[f.fid];
+    });
+    if (videos.length) {
+      const ops = LRENAME.normalizeWithDedup(videos);
+      if (ops.length) {
+        const rr = await LRENAME.batchRename(ops, cfg.cookie);
+        out.renamed = rr.ok;
+        if (rr.failed) out.errs.push('改名失败 ' + rr.failed + ' 个');
+        log('info', '待归档清理：自动改名 ' + rr.ok + ' 个（提取片名/年份/集数）', '');
+      }
+      videos.forEach(function (f) { cfg.cleanup.doneFids[f.fid] = Date.now(); });
+      // 只保留最近 5000 条记录，防无限增长
+      const keys = Object.keys(cfg.cleanup.doneFids);
+      if (keys.length > 5000) {
+        keys.sort(function (a, b) { return cfg.cleanup.doneFids[a] - cfg.cleanup.doneFids[b]; });
+        keys.slice(0, keys.length - 5000).forEach(function (k) { delete cfg.cleanup.doneFids[k]; });
+      }
+    }
+    cfg.cleanup.lastRun = Date.now();
+    save();
+  } catch (e) {
+    out.errs.push(e.message);
+    log('warn', '待归档清理异常：' + e.message, '');
+  }
+  return out;
 }
 
 /* ---------------- 离线降级观察（watch） ----------------
@@ -1524,8 +1753,10 @@ function start() {
   load();
   arm();
   setInterval(function () { watchTick(false).catch(function () {}); }, 5 * 60000);   // 每 5 分钟查一次离线降级
+  setInterval(function () { cleanupArchive(false).catch(function () {}); }, 5 * 60000); // 每 5 分钟清理待归档（删非视频+改名）
   setTimeout(function () { tick(false).catch(function () {}); }, 25000);             // 启动半分钟后先跑一轮监控
   setTimeout(function () { watchTick(false).catch(function () {}); }, 40000);        // 启动 40 秒后先查一轮降级
+  setTimeout(function () { cleanupArchive(false).catch(function () {}); }, 50000);   // 启动 50 秒后先清理一轮待归档
   try { LTMDB.load(); } catch (e) {}
   setInterval(function () { try { LTMDB.saveCache(); } catch (e) {} }, 5 * 60000);   // 每 5 分钟落盘 TMDB 缓存
 }
@@ -1535,6 +1766,7 @@ module.exports = {
   setConfig: setConfig, setMonitor: setMonitor, setFolder: setFolder,
   setSiteToken: setSiteToken, unbind: unbind, status: status,
   tick: tick, watchTick: watchTick, watchRegister: watchRegister, dirList: dirList, addTask: addTask,
+  cleanupArchive: cleanupArchive, deleteFiles: deleteFiles, searchMagnets: searchMagnets, searchNetdisks: searchNetdisks,
   pickBest: pickBest, isIsoSeed: isIsoSeed, isIsoFile: isIsoFile, isVideoFile: isVideoFile, isTsFile: isTsFile, hasTitleInName: hasTitleInName, yearsInText: yearsInText, isAnimeShare: isAnimeShare, epKey: epKey, releaseWithin: releaseWithin,
   siteExp: siteTokenExp, ensureSiteToken: ensureSiteToken,
   fetchLoginCaptcha: fetchLoginCaptcha, loginSite: loginSite,
