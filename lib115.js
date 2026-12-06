@@ -383,11 +383,105 @@ async function siteApiGated(pathname) {
   return j;
 }
 
+/* ===== 本地磁力库 =====
+ * 优先从统一资源总库(libunified 共享单例的 .m 视图)；无总库则回退 mag-extra.json。
+ * 本地优先：命中直接返回，速度快、离线可用；没命中再走不太灵实时查询兜底。 */
+const LOCAL_MAG_FILE = '/workspace/resource-app-v2/server-data/mag-extra.json';
+const LIBUNIFIED = require('./libunified.js');
+let localMagDb = null;
+function loadLocalMag() {
+  if (localMagDb !== null) return localMagDb;
+  try {
+    let raw = null;
+    let fromUnified = false;
+    // 统一总库优先（共享单例，不重复读92MB文件）
+    try {
+      const uv = LIBUNIFIED.views();
+      if (uv && uv.m && Object.keys(uv.m).length) { raw = uv.m; fromUnified = true; }
+    } catch (e) { raw = null; }
+    // 回退旧分库
+    if (!raw) raw = JSON.parse(fs.readFileSync(LOCAL_MAG_FILE, 'utf8'));
+    // 复制成独立对象，避免给共享视图对象加 __norm 造成污染
+    const mag = {};
+    for (const k of Object.keys(raw)) mag[k] = raw[k];
+    mag.__norm = {};
+    for (const k of Object.keys(mag)) {
+      if (k === '__norm') continue;
+      const n = normTitle(k);
+      if (n && !mag.__norm[n]) mag.__norm[n] = k;
+    }
+    localMagDb = mag;
+    log('info', '本地磁力库已加载(' + (fromUnified ? '统一总库' : '分库') + ')：' + (Object.keys(mag).length - 1) + ' 片名');
+  } catch (e) {
+    localMagDb = { __norm: {} };
+  }
+  return localMagDb;
+}
+function normTitle(s) {
+  return String(s || '').replace(/[\s._\-—·,，:：;；!！?？'"“”()（）\[\]【】]+/g, '').toLowerCase();
+}
+/* 本地磁力搜索，返回与 searchMagnetsGrouped 相同的 groups 格式。
+ * 精确/包含匹配片名，取最相关的若干部，每部磁力按 hash 去重。 */
+function searchMagnetsLocal(keyword, limit) {
+  limit = limit || 1000;
+  const db = loadLocalMag();
+  const nk = normTitle(keyword);
+  if (!nk || nk.length < 2) return [];
+  const hits = [];
+  for (const n of Object.keys(db.__norm || {})) {
+    const key = db.__norm[n];
+    const arr = db[key] || [];
+    let score = 0;
+    if (n === nk) score = 100;                                    // 精确匹配
+    else if (n.includes(nk)) score = 80 - Math.min(n.length - nk.length, 30);
+    else if (nk.includes(n) && n.length >= 3) score = 60 - Math.min(nk.length - n.length, 30);
+    if (!score) continue;
+    // 单集碎片降权（片名带 SxxExx / EPxx / .mkv.mp4 结尾的），避免挤占主资源展示位
+    if (/S\d{1,2}E\d{2,3}|EP\d{2,4}|\.(mkv|mp4|avi|ts)$/i.test(key)) score -= 40;
+    // 资源数加权：条数多的（主资源组）优先
+    score += Math.min(arr.length, 20) / 2;
+    hits.push({ key: key, score: score });
+  }
+  if (!hits.length) return [];
+  hits.sort((a, b) => b.score - a.score);
+  const groups = [];
+  const seenHash = {};
+  for (const h of hits.slice(0, 20)) {
+    const arr = db[h.key] || [];
+    const mags = [];
+    for (const x of arr) {
+      const u = String(x.url || '').trim();
+      if (!/^(magnet:|ed2k:\/\/)/i.test(u)) continue;
+      const hm = /btih:([0-9a-f]{32,40})/i.exec(u) || /\|([0-9a-f]{32})\|/i.exec(u);
+      const dk = hm ? hm[1].toLowerCase() : u;
+      if (seenHash[dk]) continue;
+      seenHash[dk] = 1;
+      // 从 ed2k 的文件名提取展示名
+      let nm = h.key;
+      const em = /ed2k:\/\/\|file\|([^|]+)/i.exec(u);
+      if (em) nm = decodeURIComponent(em[1]).replace(/\.[a-z0-9]+$/i, '').slice(0, 60);
+      mags.push({ name: nm, magnet: u, size: '', definition: /ed2k:\/\//i.test(u) ? 'ed2k' : '', date: '' });
+      if (mags.length >= limit) break;
+    }
+    if (mags.length) groups.push({ title: h.key, year: '', id: 'local', magnets: mags, local: true });
+  }
+  return groups;
+}
+
 /* 求片补充源：搜索"不太灵"站点 → 取详情种子 → 拿磁力链接（不提交离线）。
  * 供群友@求片时，影库没收录也能提供磁力。返回 [{name, magnet, size, definition}]。 */
 async function searchMagnets(keyword, limit) {
   limit = limit || 8;
   const out = [];
+  // 本地库优先
+  const lg = searchMagnetsLocal(keyword, limit);
+  if (lg.length) {
+    for (const g of lg) for (const m of g.magnets) {
+      out.push({ name: m.name, magnet: m.magnet, size: m.size, definition: m.definition, date: m.date });
+      if (out.length >= limit) return out;
+    }
+    if (out.length) return out;
+  }
   try {
     const j = await siteApiGated('/prod/api/v1/getVideoList?sb=' + encodeURIComponent(String(keyword).trim()) + '&sk=all&page=1&limit=10');
     const rows = (j && j.data && (j.data.data || j.data.list)) || [];
@@ -435,6 +529,12 @@ async function searchMagnets(keyword, limit) {
  * 每部剧的磁力按更新时间(ezt)降序；电影-only 结果合并为一组。 */
 async function searchMagnetsGrouped(keyword, limit) {
   limit = limit || 1000;
+  // 本地库优先：命中直接返回（快、离线可用），没命中再走实时 API 兜底
+  const localGroups = searchMagnetsLocal(keyword, limit);
+  if (localGroups.length) {
+    log('info', '磁力本地命中《' + keyword + '》：' + localGroups.length + ' 部');
+    return localGroups;
+  }
   const groups = [];
   try {
     const j = await siteApiGated('/prod/api/v1/getVideoList?sb=' + encodeURIComponent(String(keyword).trim()) + '&sk=all&page=1&limit=30');
@@ -1864,6 +1964,7 @@ module.exports = {
   setSiteToken: setSiteToken, unbind: unbind, status: status,
   tick: tick, watchTick: watchTick, watchRegister: watchRegister, dirList: dirList, addTask: addTask,
   cleanupArchive: cleanupArchive, deleteFiles: deleteFiles, searchMagnets: searchMagnets, searchMagnetsGrouped: searchMagnetsGrouped, searchNetdisks: searchNetdisks,
+  searchMagnetsLocal: searchMagnetsLocal,
   pickBest: pickBest, isIsoSeed: isIsoSeed, isIsoFile: isIsoFile, isVideoFile: isVideoFile, isTsFile: isTsFile, hasTitleInName: hasTitleInName, yearsInText: yearsInText, isAnimeShare: isAnimeShare, epKey: epKey, releaseWithin: releaseWithin,
   siteExp: siteTokenExp, ensureSiteToken: ensureSiteToken, siteApiGated: siteApiGated,
   fetchLoginCaptcha: fetchLoginCaptcha, loginSite: loginSite,

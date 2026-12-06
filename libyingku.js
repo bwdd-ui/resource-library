@@ -259,15 +259,24 @@ function ykGet(c, p) {
 }
 /* 查本地Excel链接索引（Grab4K + LGNB 合集）：片名精确/包含匹配，返回链接列表。
  * 索引文件 /workspace/求片链接索引.json，懒加载。返回 [{url, pin, src}]。 */
-let linkIndex = null;
+/* 统一资源总库：115链接(.d) + 磁力(.m) + 大包(.p) 三合一，由 libunified 共享单例加载。
+ * 优先读总库；若总库不存在则回退旧的分库文件（兼容/降级）。 */
+const LIBUNIFIED = require('./libunified.js');
 const LINK_INDEX_FILE = '/workspace/求片链接索引.json';
-let pkgIndex = null;
 const PKG_INDEX_FILE = '/workspace/电影大包索引.json';
+let linkIndex = null;
+let pkgIndex = null;
 function lookupLocalIndex(name, limit) {
   limit = limit || 10;
-  try {
-    if (!linkIndex) linkIndex = JSON.parse(fs.readFileSync(LINK_INDEX_FILE, 'utf8'));
-  } catch (e) { return []; }
+  const uv = LIBUNIFIED.views();
+  if (uv) {
+    linkIndex = uv.d;
+  } else {
+    try {
+      if (!linkIndex) linkIndex = JSON.parse(fs.readFileSync(LINK_INDEX_FILE, 'utf8'));
+    } catch (e) { return []; }
+  }
+  if (!linkIndex) return [];
   const needle = String(name || '').trim().replace(/\s+/g, '').toLowerCase();
   if (!needle) return [];
   // 精确优先，其次包含
@@ -296,9 +305,15 @@ function lookupLocalIndex(name, limit) {
  * 精确优先，其次包含匹配；返回 [{name, pkg, url, pin, dir}]。 */
 function lookupPkgIndex(name, limit) {
   limit = limit || 5;
-  try {
-    if (!pkgIndex) pkgIndex = JSON.parse(fs.readFileSync(PKG_INDEX_FILE, 'utf8'));
-  } catch (e) { return []; }
+  const uv = LIBUNIFIED.views();
+  if (uv) {
+    pkgIndex = uv.p;
+  } else {
+    try {
+      if (!pkgIndex) pkgIndex = JSON.parse(fs.readFileSync(PKG_INDEX_FILE, 'utf8'));
+    } catch (e) { return []; }
+  }
+  if (!pkgIndex) return [];
   const needle = String(name || '').trim().replace(/\s+/g, '').toLowerCase();
   if (needle.length < 2) return [];
   let out = [];
