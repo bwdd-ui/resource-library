@@ -429,6 +429,57 @@ async function searchMagnets(keyword, limit) {
   return out;
 }
 
+/* 求片补充（模糊搜索·分组版）：片名在「不太灵」可能匹配多部剧（如"进击的巨人"9部）。
+ * 遍历全部匹配剧，每部取磁力并按剧分组返回，便于群内区分展示。
+ * 返回 [{ title, year, id, magnets:[{name,magnet,size,definition,date}] }]。
+ * 每部剧的磁力按更新时间(ezt)降序；电影-only 结果合并为一组。 */
+async function searchMagnetsGrouped(keyword, limit) {
+  limit = limit || 1000;
+  const groups = [];
+  try {
+    const j = await siteApiGated('/prod/api/v1/getVideoList?sb=' + encodeURIComponent(String(keyword).trim()) + '&sk=all&page=1&limit=30');
+    const rows = (j && j.data && (j.data.data || j.data.list)) || [];
+    if (!rows.length) return groups;
+    // 用 siteApiGated 拿到的 token 已内含鉴权，逐部剧查详情
+    for (const r of rows) {
+      const id = r.id || r.code;
+      if (!id) continue;
+      try {
+        const dj = await siteApiGated('/prod/api/v1/getVideoDetail?id=' + encodeURIComponent(id));
+        const seeds = (dj && dj.data && dj.data.all_seeds) || [];
+        const cand = seeds.filter(function (s) { return !/\.iso\b/i.test(s.zname || ''); })
+                          .sort(function (a, b) { return String(b.ezt || '').localeCompare(String(a.ezt || '')); })
+                          .slice(0, limit);
+        const mags = [];
+        const pool = 6;
+        for (let i = 0; i < cand.length; i += pool) {
+          const batch = cand.slice(i, i + pool);
+          const results = await Promise.all(batch.map(async function (s) {
+            try {
+              const mj = await siteApiGated('/prod/api/v1/recordMagnetView?id=' + encodeURIComponent(s.id) + '&grant=');
+              const link = mj && mj.data && (mj.data.zlink || mj.data.link);
+              if (link && /^magnet:/i.test(link)) {
+                return { name: String(s.zname || r.name || keyword).slice(0, 60), magnet: link, size: String(s.zsize || ''), definition: String(s.definition_group || ''), date: String(s.ezt || '') };
+              }
+            } catch (e) {}
+            return null;
+          }));
+          results.forEach(function (x) { if (x) mags.push(x); });
+        }
+        if (mags.length) {
+          groups.push({
+            title: String(r.name || r.title || keyword),
+            year: String(r.years || ''),
+            id: id,
+            magnets: mags
+          });
+        }
+      } catch (e) { /* 单部剧失败不影响其他 */ }
+    }
+  } catch (e) { /* 模糊搜索失败静默 */ }
+  return groups;
+}
+
 /* 求片补充：按片名取「不太灵」站点的网盘链接（115/夸克/光鸭/迅雷/百度等）
  * 与 searchMagnets 共用鉴权，从 getVideoDetail 的 movies_online_seed 提取，全部返回不截断。
  * 返回 [{name, type, label, url, pin, date}]。失败返回空数组，不影响主流程。 */
@@ -631,10 +682,11 @@ function fmtSize(n) {
   return Math.round(n / 1024) + ' KB';
 }
 
-/* 文件级 ISO 原盘判定（按实际文件名，与分享标题无关）：.iso 扩展名，或 BDMV 目录结构 */
+/* 文件级 ISO 原盘判定（按实际文件名，与分享标题无关）：.iso 扩展名，或 BDMV 目录结构。
+ * 用户规则：.m2ts/.mts（BDMV 原盘拆出来的流）与 ISO 一样剔除，走 skipIso 开关（带"要ISO"可豁免）。 */
 function isIsoFile(f) {
   const p = String(f && f.name || '');
-  return /\.iso$/i.test(p) || /(^|\/)BDMV\//i.test(p) || /(^|\/)(INDEX|MOVIEOBJ)\.BDM$/i.test(p);
+  return /\.iso$/i.test(p) || /\.m2?ts$/i.test(p) || /(^|\/)BDMV\//i.test(p) || /(^|\/)(INDEX|MOVIEOBJ)\.BDM$/i.test(p);
 }
 
 /* 视频文件判定（防投毒白名单）：常见视频容器扩展名；BDMV 原盘结构也算视频类 */
@@ -845,10 +897,16 @@ function yearBadVideos(title, files, minYear, tmdbYear, recency) {
       fail = uploadY;
     } else if (!animeTv) {
       // 条件2（仅非动漫）：内容年份以文件名为准 → 标题 → TMDB兜底
-      const fileYs = contentYears(f.name);
-      const cy = fileYs.length ? fileYs : fallbackYears;
-      const contentY = cy.length ? Math.max.apply(null, cy) : 0;
-      if (minYear > 0 && contentY > 0 && contentY < minYear) fail = contentY;
+      // 【新上传豁免】文件上传时间在动态窗口内（如今天上传的新集/新压制），
+      // 内容年份只反映作品首播年份（如仙逆2023），不应据此剔除新上传的资源。
+      const freshUpload = (recency && (recency.movieDays > 0 || recency.tvDays > 0) && ts > 0 &&
+                           withinRecency(ts, isTv || animeTv, recency.movieDays, recency.tvDays));
+      if (!freshUpload) {
+        const fileYs = contentYears(f.name);
+        const cy = fileYs.length ? fileYs : fallbackYears;
+        const contentY = cy.length ? Math.max.apply(null, cy) : 0;
+        if (minYear > 0 && contentY > 0 && contentY < minYear) fail = contentY;
+      }
     }
     if (fail) bad.push({ id: f.id, name: String(f.name).split('/').pop(), year: fail, size: Number(f.size) || 0, reason: reason, isTv: isTv });
   });
@@ -919,27 +977,20 @@ async function saveShare(url, pid) {
   /* 年份下限防护（文件级筛选）：逐个视频文件看文件名年份，<minYear 或无年份的老片剔除，
    * 保留达标的视频继续转存（不整包跳过）。动漫豁免（沿用第一季年份）。
    * 结果并入返回值的 yearSkipped/yearSkippedSize/yearFound 供群播报。 */
-  const minYear = Number(url && typeof url === 'object' && url.minYear) || 0;
-  // 动态时间窗：电影≤movieDays天、电视剧≤tvDays天（0=不启用）。用户规则默认统一365天，由 qqbot 配置传入。
-  // 【去重优先规则】库里已有的片 → 正常执行365天；库里没有的新片 → 豁免365天时间窗。
-  // 只豁免 recency 时间窗；minYear(2026)、ISO/TS/小体积/命名/去重等规则全部照常。
+  let minYear = Number(url && typeof url === 'object' && url.minYear) || 0;
+  // 动态时间窗：电影≤movieDays天、电视剧≤tvDays天（0=不启用）。
+  // 【存量对照豁免规则】对照115存量目录树：库里已有的片 → 正常执行时间窗+年份规则；
+  // 库里没有的片 → 豁免时间窗(minYear/movieDays/tvDays)，只要其他规则(ISO/TS/小体积/命名/去重/1TB)符合就保存。
   const recency = {
     movieDays: Number(url && typeof url === 'object' && url.movieDays) || 0,
     tvDays: Number(url && typeof url === 'object' && url.tvDays) || 0
   };
   let filmInStock = url && typeof url === 'object' && url.stockDedup === false ? true : isFilmInStock(walk.title);
-  if (!filmInStock && (recency.movieDays || recency.tvDays)) {
-    // 保护：库里没有也不能无条件豁免——内容年份必须 ≥ 当前年-2（近2年），
-    // 否则 1984/1989/2015 这类老片会因"库里没有"而绕过365天混进来。
-    const titleYears = contentYears(walk.title);
-    const oldestAllowed = new Date().getFullYear() - 2;
-    const maxTitleYear = titleYears.length ? Math.max.apply(null, titleYears) : 0;
-    if (maxTitleYear > 0 && maxTitleYear < oldestAllowed) {
-      filmInStock = true;   // 内容年份太老 → 不豁免，照常执行365天（会被剔）
-    } else {
-      log('info', '去重优先：库中没有《' + String(walk.title || '').slice(0, 40) + '》，豁免365天时间窗', walk.title);
-      recency.movieDays = 0; recency.tvDays = 0;
-    }
+  if (!filmInStock) {
+    // 存量里没有这部片 → 豁免365天时间窗 + 年份下限
+    log('info', '存量对照：库中没有《' + String(walk.title || '').slice(0, 40) + '》，豁免365天与年份下限，按其他规则保存', walk.title);
+    recency.movieDays = 0; recency.tvDays = 0;
+    minYear = 0;
   }
   let yearFiles = [];
   let yearFound = [];
@@ -1766,9 +1817,9 @@ module.exports = {
   setConfig: setConfig, setMonitor: setMonitor, setFolder: setFolder,
   setSiteToken: setSiteToken, unbind: unbind, status: status,
   tick: tick, watchTick: watchTick, watchRegister: watchRegister, dirList: dirList, addTask: addTask,
-  cleanupArchive: cleanupArchive, deleteFiles: deleteFiles, searchMagnets: searchMagnets, searchNetdisks: searchNetdisks,
+  cleanupArchive: cleanupArchive, deleteFiles: deleteFiles, searchMagnets: searchMagnets, searchMagnetsGrouped: searchMagnetsGrouped, searchNetdisks: searchNetdisks,
   pickBest: pickBest, isIsoSeed: isIsoSeed, isIsoFile: isIsoFile, isVideoFile: isVideoFile, isTsFile: isTsFile, hasTitleInName: hasTitleInName, yearsInText: yearsInText, isAnimeShare: isAnimeShare, epKey: epKey, releaseWithin: releaseWithin,
-  siteExp: siteTokenExp, ensureSiteToken: ensureSiteToken,
+  siteExp: siteTokenExp, ensureSiteToken: ensureSiteToken, siteApiGated: siteApiGated,
   fetchLoginCaptcha: fetchLoginCaptcha, loginSite: loginSite,
   parseShareLinks: parseShareLinks, shareWalk: shareWalk, saveShare: saveShare, fmtSize: fmtSize,
   setNotify: setNotify

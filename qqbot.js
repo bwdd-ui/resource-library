@@ -56,8 +56,8 @@ function load() {
   cfg.done = cfg.done || {};
   cfg.log = cfg.log || [];
   cfg.activeGroups = cfg.activeGroups || {};   // 记住发过消息的群 openid（主动汇报目标）
-  cfg.pushGroup = String(cfg.pushGroup || ''); // 主动汇报固定目标群 openid（用户指定群548386167）
-  cfg.askGroup = String(cfg.askGroup || '830DB2426CA4CCAE906AAC6AFAB3BEDB'); // 求片反馈目标群 openid（群1136289741）
+  cfg.pushGroup = String(cfg.pushGroup || ''); // 主动汇报固定目标群 openid（部署者配置）
+  cfg.askGroup = String(cfg.askGroup || ''); // 求片反馈目标群 openid（部署者在 qqbot.json 配置）
   cfg.skipIso = cfg.skipIso !== false;         // 转存时剔除 ISO 原盘（默认开，false 关闭）
   cfg.skipTs = cfg.skipTs !== false;           // 转存时剔除 .ts 视频流文件（默认开，false 关闭）
   cfg.skipNoTitle = cfg.skipNoTitle !== false; // 文件名全部不含影视名称的分享整体跳过（默认开，false 关闭）
@@ -548,7 +548,7 @@ function brief(arr, max) {
 }
 
 function fmtNotify(list, mode) {
-  // mode='magnet' 只输出新磁力链接（发旧群1136289741）；mode='status' 只输出离线状态（发新群548386167）；缺省全输出
+  // mode='magnet' 只输出新磁力链接；mode='status' 只输出离线状态；缺省全输出。目标群由 cfg.askGroup/cfg.pushGroup 配置。
   const m = [], d = [], g = [], v = [], rs = [];
   (list || []).forEach(function (n) {
     const dt = n.data || {};
@@ -556,7 +556,7 @@ function fmtNotify(list, mode) {
     const nm = String(dt.name || '').replace(/^【[^】]*】/, '').slice(0, 45);
     if (n.type === 'magnet') {
       let s = '📥 ' + (title || nm) + (nm && nm !== title ? ' · ' + nm : '');
-      if (dt.link) s += '\n🔗 ' + String(dt.link);   // 磁力链接推送到群
+      if (dt.link) s += '\n' + String(dt.link);   // 磁力链接裸写，不加🔗图标
       m.push(s);
     }
     else if (n.type === 'offline_done') d.push('✅ ' + (title || nm) + (nm && nm !== title ? ' · ' + nm : ''));
@@ -597,7 +597,7 @@ function scheduleRecall(gid, messageId, delayMs) {
   }, delayMs || 90000);
 }
 
-/* 把群内 115 分享的转存反馈发到固定反馈群（pushGroup，如548386167），卡片式排版。
+/* 把群内 115 分享的转存反馈发到固定反馈群（pushGroup，由配置指定），卡片式排版。
  * 失败静默不影响主流程。 */
 /* 把长文本按条目边界（\n\n 或 \n）切成 ≤maxChars 的片段，不丢内容。
  * 优先在段落边界切；单段超长再按行切；行仍超长才硬切。 */
@@ -696,7 +696,7 @@ async function mirrorToPushGroup(msg, title, footer, plain, targetGroup, isRawCa
 }
 
 function pushTargets() {
-  // 主动汇报固定目标群（用户指定：转存状态/磁力反馈发到群548386167）。
+  // 主动汇报固定目标群（由配置指定）。
   // 用独立配置 pushGroup，不影响 cfg.groups（消息接收白名单）。
   if (cfg.pushGroup) return [cfg.pushGroup];
   if (cfg.groups && cfg.groups.length) return cfg.groups.slice();
@@ -774,22 +774,22 @@ async function flushNotify() {
   try {
     if (!cfg.appId || !cfg.secret || !cfg.on) return;
     await fetchToken().catch(function () {});
-    // 分流：磁力链接→旧群1136289741；离线状态→新群548386167（pushGroup）
+    // 分流：磁力链接→askGroup；离线状态→pushGroup（均由配置指定）
     const magnetList = buf.filter(function (n) { return n.type === 'magnet'; });
     const statusList = buf.filter(function (n) { return n.type !== 'magnet'; });
     let anySent = 0;
-    const oldGroup = '830DB2426CA4CCAE906AAC6AFAB3BEDB';   // 群1136289741
+    const magnetTarget = cfg.askGroup || cfg.pushGroup;   // 磁力链接推送目标群（配置）
     const magnetText = fmtNotify(magnetList, 'magnet');
-    if (magnetText) {
-      const r1 = await pushToGroups(magnetText, [oldGroup]);
+    if (magnetText && magnetTarget) {
+      const r1 = await pushToGroups(magnetText, [magnetTarget]);
       anySent += r1.sent || 0;
-      log('info', '磁力链接已推送到群1136289741（' + magnetList.length + ' 条）', magnetText.slice(0, 60));
+      log('info', '磁力链接已推送到群（' + magnetList.length + ' 条）', magnetText.slice(0, 60));
     }
     const statusText = fmtNotify(statusList, 'status');
     if (statusText) {
-      const r2 = await pushToGroups(statusText);   // 走 pushTargets → pushGroup(548386167)
+      const r2 = await pushToGroups(statusText);   // 走 pushTargets → pushGroup（配置）
       anySent += r2.sent || 0;
-      log('info', '离线状态已推送到反馈群548386167（' + statusList.length + ' 条）', statusText.slice(0, 60));
+      log('info', '离线状态已推送到反馈群（' + statusList.length + ' 条）', statusText.slice(0, 60));
     }
     lastPush = Date.now();
     if (!anySent && magnetList.length + statusList.length) notifyBuf = buf.concat(notifyBuf);   // 全失败：放回缓冲重试
@@ -1028,12 +1028,17 @@ async function onMessage(type, d) {
         log('debug', '疑似反馈/吐槽，跳过求片：' + String(text).slice(0, 40), '');
         return;
       }
-      const name = text.replace(/^(精确搜索|搜索|求片|找)\s*/i, '').trim().slice(0, 40);
+      // 是否明确要求磁力：文本含"磁力/magnet/bt种子/种子"等，才在有网盘时也提供磁力
+      const wantMagnet = /磁力|magnet|bt种子|种子链接|要bt|要torrent/i.test(text);
+      // 剔除求片指令词（整体优先，避免"磁力链接"只去掉"磁力"残留"链接"）
+      const name = text.replace(/^(精确搜索|搜索|求片|找)\s*/i, '')
+        .replace(/磁力链接|磁力|magnet|bt种子|种子链接|链接|要bt|要torrent/gi, '')
+        .trim().slice(0, 40);
       if (name.length >= 2) {
         // 无限速：群友@求片立即反馈（反馈只发新群，不在原群刷屏）
         log('info', '求片查询: ' + name, isGroup ? '群消息' : '私聊');
         // 求片：不套任何规则，影库里有什么就提供什么（宽松匹配 + 全部版本）
-        const info = await LYK.lookupLinks(name, {});
+        const info = await LYK.lookupLinks(name, { strict: true });   // 群内求片默认精确搜索：不认子串模糊，避免"镖人：风起大漠"误命中"镖人2023"
         const netdisk = [];    // 网盘类资源
         const magnets = [];    // 磁力类资源
 
@@ -1044,26 +1049,47 @@ async function onMessage(type, d) {
             resolution: info.resolution, expiry: info.expiry
           }];
           resList.forEach(function (x) {
+            const url = String(x.url || '').trim();
+            // 影库里也有磁力链接（provider="磁力链接"），不能当网盘显示：转入磁力组
+            if (/^magnet:/i.test(url)) {
+              const title = (x.film || name) + (x.year ? '（' + x.year + '）' : '');
+              magnets.push({
+                title: x.title ? String(x.title).slice(0, 60) : title,
+                meta: [x.size].filter(Boolean).join(' · '),
+                size: x.size || '', url: url, pin: '', extra: '',
+                date: '', grp: title + '〔影库收录〕'
+              });
+              return;
+            }
             netdisk.push({
               title: (x.film || name) + (x.year ? '（' + x.year + '）' : ''),
               // 115 链接不重复标"115 网盘"；非115（夸克/百度等）才标来源，便于识别
               meta: [(/115/i.test(String(x.provider || '')) ? '' : x.provider), x.resolution, x.size].filter(Boolean).join(' · '),
-              size: x.size, url: x.url, pin: x.pin,
+              size: x.size, url: url, pin: x.pin,
               extra: [x.title ? String(x.title).slice(0, 28) : ''].filter(Boolean).join('\n')
             });
           });
         }
-        // 扩充源：不太灵站点磁力
-        try {
-          const mgs = await L115.searchMagnets(name, 1000);   // 取全部磁力（limit 1000，实际以网站数量为准）
-          mgs.forEach(function (m) {
-            magnets.push({
-              title: m.name,
-              meta: [m.definition, m.size].filter(Boolean).join(' · '),
-              size: m.size, url: m.magnet, pin: '', extra: '', date: m.date || ''
+        // 扩充源：不太灵站点磁力（模糊搜索——搜出几部剧就推几部，每部按剧分组）
+        // 仅"明确要磁力"时才查；无网盘兜底的情况在网盘源查完后补查
+        let magnetQueried = false;
+        async function queryMagnets() {
+          if (magnetQueried) return;
+          magnetQueried = true;
+          try {
+            const groups = await L115.searchMagnetsGrouped(name, 1000);
+            groups.forEach(function (g) {
+              g.magnets.forEach(function (m) {
+                magnets.push({
+                  title: m.name,
+                  meta: [m.definition, m.size].filter(Boolean).join(' · '),
+                  size: m.size, url: m.magnet, pin: '', extra: '', date: m.date || '', grp: g.title + (g.year ? '（' + g.year + '）' : '')
+                });
+              });
             });
-          });
-        } catch (e) { /* 磁力补充失败静默 */ }
+          } catch (e) { /* 磁力补充失败静默 */ }
+        }
+        if (wantMagnet) await queryMagnets();
 
         // 扩充源：不太灵站点网盘链接（115/夸克/光鸭/迅雷等，全部取）
         try {
@@ -1101,6 +1127,11 @@ async function onMessage(type, d) {
           });
         } catch (e) { /* 大包索引失败静默 */ }
 
+        // 明确要磁力 → 只发磁力，丢弃网盘；默认 → 只发网盘，无网盘时提示如何求磁力
+        if (wantMagnet) netdisk.length = 0;        // 求片带"磁力"：只给磁力链接
+        else if (netdisk.length) magnets.length = 0;   // 默认：有网盘就不发磁力
+        const noNetdisk = netdisk.length === 0;   // 供反馈分支决定是否提示磁力求片方法
+
         // 网盘按大小升序（大小未知排最后）；磁力按网站更新时间降序（最新在前，对应集数更新顺序）
         const bySize = function (a, b) {
           const sa = sizeToBytes(a.size), sb = sizeToBytes(b.size);
@@ -1112,30 +1143,60 @@ async function onMessage(type, d) {
         const byDate = function (a, b) {
           return String(b.date || '').localeCompare(String(a.date || ''));   // 更新时间降序
         };
+        // 磁力按 btih 去重：同一资源可能被影库和不太灵同时返回，只保留信息更全的一条
+        // （不太灵带 date/画质/大小，优先；影库"QQ群收录"信息少，遇到重复时剔除）
+        function btih(u) {
+          const m = /^magnet:\?xt=urn:btih:([0-9a-f]{40})/i.exec(String(u || '').trim());
+          return m ? m[1].toLowerCase() : null;
+        }
+        const seenHash = {};
+        const dedupMagnets = [];
+        // 先收有更新时间/画质的（不太灵），再收影库的，保证重复时前者胜出
+        const orderedMagnets = magnets.slice().sort(function (a, b) {
+          const ra = (a.date ? 1 : 0) + (a.meta && /GB|MB|TB|P/i.test(a.meta) ? 1 : 0);
+          const rb = (b.date ? 1 : 0) + (b.meta && /GB|MB|TB|P/i.test(b.meta) ? 1 : 0);
+          return rb - ra;
+        });
+        orderedMagnets.forEach(function (m) {
+          const h = btih(m.url);
+          if (h) { if (seenHash[h]) return; seenHash[h] = 1; }
+          dedupMagnets.push(m);
+        });
+        magnets.length = 0;
+        dedupMagnets.forEach(function (m) { magnets.push(m); });
         netdisk.sort(bySize);
         magnets.sort(byDate);
 
-        // 求片反馈：按「网盘/磁力」分类（网盘大小升序、磁力更新时间降序），带序号，合并成一条卡片
-        const askGroup = cfg.askGroup || '830DB2426CA4CCAE906AAC6AFAB3BEDB';
+        // 求片反馈：网盘（精确·大小升序）+ 磁力（模糊·按剧分组·每组更新时间降序），带序号
+        const askGroup = cfg.askGroup || cfg.pushGroup;
         const groups = [];
         if (netdisk.length) {
           groups.push({ label: '### 📦 网盘链接 · ' + netdisk.length + ' 个', items: netdisk, type: 'netdisk' });
         }
+        // 磁力按剧分组：每组一个标题，让人一眼看出搜出几部剧
         if (magnets.length) {
-          groups.push({ label: '### 🧲 磁力链接 · ' + magnets.length + ' 个', items: magnets, type: 'magnet' });
+          const grpMap = {};
+          magnets.forEach(function (m) { const k = m.grp || '其他'; (grpMap[k] = grpMap[k] || []).push(m); });
+          const totalG = Object.keys(grpMap).length;
+          let gi = 0;
+          for (const gname of Object.keys(grpMap)) {
+            gi++;
+            groups.push({
+              label: '### 🧲 ' + gname + ' · ' + grpMap[gname].length + ' 个〔剧 ' + gi + '/' + totalG + '〕',
+              items: grpMap[gname], type: 'magnet'
+            });
+          }
         }
         if (groups.length) {
           let seq = 0;
-          // 统一走「连续引用块」样式（图2）：所有条目都进引用块，竖线贯穿整卡
+          // 统一走「连续引用块」样式：所有条目都进引用块，竖线贯穿整卡
           const blocks = groups.map(function (g) {
             const isMagnet = g.type === 'magnet';
             const items = g.items.map(function (it) {
               seq++;
               const lines = [];
-              // 磁力资源名加粗；网盘资源名普通（加粗在引用块内 QQ 不渲染，但写上无害）
               lines.push((isMagnet ? '**' + seq + '. ' + it.title + '**' : seq + '. ' + it.title));
               if (it.meta) lines.push(it.meta);
-              // 提取码拼进链接（?password=xxx），不再单列提取码行
               let u = String(it.url || '');
               if (it.pin && !/[?&]password=/i.test(u)) {
                 u += (u.indexOf('?') >= 0 ? '&' : '?') + 'password=' + encodeURIComponent(it.pin);
@@ -1155,10 +1216,20 @@ async function onMessage(type, d) {
             out.push('> ' + l); prevQuote = true;
           });
           while (out.length && out[out.length - 1] === '>') out.pop();
-          const card = '## 🎬 求片反馈\n\n' + out.join('\n');
+          // 顶部提示：搜出几部剧
+          const magnetGroupCount = groups.filter(function (g) { return g.type === 'magnet'; }).length;
+          const banner = magnetGroupCount > 1 ? '> 🔎 磁力模糊搜索：共找到 **' + magnetGroupCount + ' 部**相关剧集，已按剧分组↓\n\n' : '';
+          const card = '## 🎬 求片反馈\n\n' + banner + out.join('\n');
           mirrorToPushGroup(card, null, null, true, askGroup, true, 90000);   // 求片反馈90秒后自动撤回
         } else {
-          mirrorToPushGroup('📚 未找到《' + name + '》的资源', '🎬 求片反馈', null, true, askGroup, false, 90000);   // 90秒后撤回
+          // 无网盘链接：不自动发磁力，提示用户如何明确求磁力
+          const tip = wantMagnet
+            ? ('📚 未找到《' + name + '》的磁力链接')
+            : ('📚 未找到《' + name + '》的网盘链接\n\n' +
+               '如需磁力链接，请这样 @我求片：\n' +
+               '> ' + name + ' 磁力\n\n' +
+               '（在剧名后加「磁力」二字，我就会搜索磁力链接）');
+          mirrorToPushGroup(tip, '🎬 求片反馈', null, true, askGroup, false, 90000);   // 90秒后撤回
         }
       }
       return;
@@ -1315,7 +1386,7 @@ async function onMessage(type, d) {
       if (skipped && !forceIso) msg += '\n\n⏭️ 之前已转存 ' + skipped + ' 个，跳过';
       if (failList.length) msg += '\n\n' + failList.join('\n\n');
       if (msg.length > 7000) msg = msg.slice(0, 7000) + '\n…（内容过长已截断）';   /* Markdown 5 片 × 1500 容量 */
-      // 转存状态反馈只发到反馈群548386167（原群不回执，按用户要求）
+      // 转存状态反馈只发到反馈群（原群不回执，按用户要求）
       await mirrorToPushGroup(msg);
     } else if (skipList.length) {
       /* 提示语按实际剔除原因动态生成——不再一律说"想收原盘带要ISO"（TS/年份/存量等场景会误导） */
@@ -1338,7 +1409,7 @@ async function onMessage(type, d) {
       if (tip) msg += '\n\n' + tip;
       if (skipped && !forceIso) msg += '\n\n之前已转存 ' + skipped + ' 个，跳过';
       if (failList.length) msg += '\n\n' + failList.join('\n\n');
-      // 转存状态反馈只发到反馈群548386167（原群不回执）
+      // 转存状态反馈只发到反馈群（原群不回执）
       await mirrorToPushGroup(msg);
     } else if (failList.length && failList.every(function (f) { return /HTTP 40[35]/.test(f); })) {
       await mirrorToPushGroup('❌ 转存失败：115 限流较久未解除（已自动重试 4 次）。稍后把链接再发一次即可，我会重新处理。');
