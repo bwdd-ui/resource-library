@@ -145,6 +145,29 @@ async function handle115(req, res, url) {
     }
   }
 
+  /* 115 二维码登录：用户不用提供 Cookie，手机 115 App 扫码即可自动绑定（首次免 token） */
+  if (p === '/api/115/qrlogin/token' && req.method === 'GET') {
+    try { return sendJson(res, 200, { ok: true, qr: await L115.qrLoginToken() }); }
+    catch (e) { return sendJson(res, 400, { error: e.message }); }
+  }
+  if (p === '/api/115/qrlogin/status' && req.method === 'GET') {
+    try {
+      const u = url.searchParams.get('uid'), t = url.searchParams.get('time'), s = url.searchParams.get('sign');
+      if (!u || !t || !s) return sendJson(res, 400, { error: '缺少 uid/time/sign' });
+      return sendJson(res, 200, Object.assign({ ok: true }, await L115.qrLoginStatus(u, t, s)));
+    } catch (e) { return sendJson(res, 400, { error: e.message }); }
+  }
+  if (p === '/api/115/qrlogin/confirm' && req.method === 'POST') {
+    if (configured && !authed) return sendJson(res, 403, { error: '需要绑定码' });
+    let body;
+    try { body = await readBody(req); } catch (e) { return sendJson(res, 400, { error: e.message }); }
+    try {
+      const r = await L115.qrLoginConfirm(body.uid);
+      const bound = await L115.setConfig(r.cookie);   // 复用现有校验+保存+生成绑定码
+      return sendJson(res, 200, { ok: true, uid: r.uid, token: bound.token, user: bound.user });
+    } catch (e) { return sendJson(res, 400, { error: e.message }); }
+  }
+
   /* 未配置时 status 放行，让页面显示引导 */
   if (p === '/api/115/status' && req.method === 'GET') {
     if (configured && !authed) return sendJson(res, 403, { error: '需要绑定码', needToken: true });

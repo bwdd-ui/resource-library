@@ -1658,6 +1658,51 @@ async function tick(manual, rescan) {
 /* ---------------- 对外接口 ---------------- */
 
 /* 保存 Cookie（首次会生成 token 一次性返回给页面） */
+/* ---------------- 115 二维码登录（后台自动提取 Cookie，用户只需手机扫码） ----------------
+ * 用户提供不了 Cookie 时的最简路径：AI 调 qrLoginToken 拿二维码 → 用户用 115 App 扫码 →
+ * AI 轮询 qrLoginStatus 确认 → 调 qrLoginConfirm 拿 Cookie → setConfig 自动保存。
+ * 用 115 官方 qrcodeapi/passportapi，无需账号密码、无需 F12、不受 webapi WAF 拦截。 */
+async function qrLoginToken() {
+  const r = await raw('https://qrcodeapi.115.com/api/1.0/web/1.0/token', { headers: { 'User-Agent': UA_PC } });
+  const j = parseJson(r.text);
+  if (!(j && j.state === 1 && j.data && j.data.uid)) throw new Error((j && j.message) || '获取二维码失败');
+  return { uid: j.data.uid, time: j.data.time, sign: j.data.sign,
+           scanUrl: j.data.qrcode || ('https://115.com/scan/dg-' + j.data.uid) };
+}
+async function qrLoginStatus(uid, time, sign) {
+  // get/status 是长轮询接口，可能等 30s+，单独用更长超时（raw 写死 20s 不够）
+  const q = new URLSearchParams({ uid: String(uid), time: String(time), sign: String(sign) });
+  const text = await new Promise(function (resolve, reject) {
+    const req = https.get('https://qrcodeapi.115.com/get/status/?' + q.toString(), { headers: { 'User-Agent': UA_PC }, timeout: 60000 }, function (res) {
+      const chunks = []; res.on('data', function (c) { chunks.push(c); });
+      res.on('end', function () { resolve(Buffer.concat(chunks).toString('utf8')); });
+    });
+    req.on('timeout', function () { req.destroy(); reject(new Error('查询扫码状态超时')); });
+    req.on('error', reject);
+  });
+  const j = parseJson(text);
+  if (!(j && j.state === 1)) throw new Error((j && j.message) || '查询扫码状态失败');
+  const d = j.data || {};
+  // 未扫码 data 为空；已扫码待确认返回 uid+...；已确认返回带登录凭证
+  return { scanned: !!(d && Object.keys(d).length), status: Number(d.status || 0), data: d };
+}
+async function qrLoginConfirm(uid) {
+  const form = new URLSearchParams({ app: 'web', account: String(uid) });
+  const r = await raw('https://passportapi.115.com/app/1.0/web/1.0/login/qrcode/', {
+    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': UA_PC, Referer: 'https://115.com/' }, body: form.toString()
+  });
+  const j = parseJson(r.text);
+  if (!(j && j.state === 1 && j.data)) throw new Error((j && j.message) || '确认登录失败');
+  const d = j.data;
+  // 115 返回 cookie 字段（不同版本字段名可能是 cookie / cookies / 直接对象）
+  let cookie = '';
+  if (typeof d.cookie === 'string') cookie = d.cookie;
+  else if (d.cookies) cookie = typeof d.cookies === 'string' ? d.cookies : Object.entries(d.cookies).map(function (e) { return e[0] + '=' + e[1]; }).join('; ');
+  else if (d.UID && d.USERSESSIONID) cookie = 'UID=' + d.UID + '; USERSESSIONID=' + d.USERSESSIONID + (d.CID ? '; CID=' + d.CID : '') + (d.KID ? '; KID=' + d.KID : '');
+  if (!cookie) throw new Error('扫码成功但未取到 Cookie，请手动提供 Cookie');
+  return { cookie: cookie, uid: d.UID || uid };
+}
+
 async function setConfig(cookie) {
   const old = cfg.cookie;
   cfg.cookie = String(cookie || '').trim();
@@ -1815,6 +1860,7 @@ function start() {
 module.exports = {
   start: start, load: load, save: save, token: token,
   setConfig: setConfig, setMonitor: setMonitor, setFolder: setFolder,
+  qrLoginToken: qrLoginToken, qrLoginStatus: qrLoginStatus, qrLoginConfirm: qrLoginConfirm,
   setSiteToken: setSiteToken, unbind: unbind, status: status,
   tick: tick, watchTick: watchTick, watchRegister: watchRegister, dirList: dirList, addTask: addTask,
   cleanupArchive: cleanupArchive, deleteFiles: deleteFiles, searchMagnets: searchMagnets, searchMagnetsGrouped: searchMagnetsGrouped, searchNetdisks: searchNetdisks,
