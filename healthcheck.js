@@ -100,48 +100,63 @@ async function archiveTick() {
   log('🔄 离线观察触发 ' + (w ? 'HTTP' + w.status : '失败') + (cleaned ? ' 完成' + cleaned : ''));
 }
 
-/* server.js 进程是否存活 */
-function serverAlive() {
-  try {
-    const out = execFileSync('pgrep', ['-f', 'node server.js'], { encoding: 'utf8' });
-    return out.trim().split('\n').filter(Boolean).length > 0;
-  } catch (e) { return false; }
+/* server.js 进程是否存活 —— 用端口 HTTP 探测作为权威判据，
+ * 不再用 pgrep -f 'node server.js'（路径/参数不同会误判，且会误杀无关 shell）。 */
+const PID_FILE = path.join(DATA_DIR, 'server.pid');
+function serverAlive() { return false; }   // 由 check() 的 httpOk 判定，保留占位兼容
+
+function readServerPid() {
+  try { const n = parseInt(fs.readFileSync(PID_FILE, 'utf8').trim(), 10); return n > 1 ? n : 0; } catch (e) { return 0; }
+}
+function killServer() {
+  const pid = readServerPid();
+  if (!pid) return;
+  try { process.kill(pid, 0); process.kill(pid, 'SIGTERM'); log('已停旧 server pid=' + pid); } catch (e) {}
 }
 
-/* 重启 server.js：先 kill 旧进程，再 detached 拉起 */
+/* 重启 server.js：精确 kill（PID 文件），detached 拉起，写回 PID，确认端口就绪 */
 function restartServer() {
+  if (restarting) return;
+  restarting = true;
   log('⚠️ 触发重启 server.js …');
-  try { execFileSync('pkill', ['-f', 'node server.js']); } catch (e) {}
-  setTimeout(function () {
+  killServer();
+  setTimeout(async function () {
     try {
+      const logFd = fs.openSync(path.join(DATA_DIR, 'server.out'), 'a');
       const child = spawn(process.execPath, [SERVER_SCRIPT], {
-        cwd: ROOT, detached: true, stdio: 'ignore', env: process.env
+        cwd: ROOT, detached: true, stdio: ['ignore', logFd, logFd], env: process.env
       });
       child.unref();
+      fs.writeFileSync(PID_FILE, String(child.pid));
       log('✅ 已重新拉起 server.js，pid=' + child.pid);
-    } catch (e) { log('❌ 重启失败：' + e.message); }
+      // 等端口就绪（最多 15 秒），确认真正启动成功再清零计数
+      for (let i = 0; i < 15; i++) {
+        await new Promise(function (r) { setTimeout(r, 1000); });
+        const resp = await httpGet('/', 3000);
+        if (resp && resp.status === 200) { log('✅ server 端口已就绪'); failCount = 0; restarting = false; return; }
+      }
+      log('❌ 重启后端口迟迟未就绪，下轮继续观察');
+      restarting = false;
+    } catch (e) { log('❌ 重启失败：' + e.message); restarting = false; }
   }, 1500);
 }
+let restarting = false;
 
 let failCount = 0;
 
 async function check() {
-  const alive = serverAlive();
   const resp = await httpGet('/', 5000);
   const httpOk = !!(resp && (resp.status === 200));
   const bot = readBotState();
   const age = bot.lastConnectedAt ? (Date.now() - bot.lastConnectedAt) : Infinity;
-  // 机器人连接成功后心跳不写日志，故"连接日志时间"仅作提示，不作为健康判据。
-  // 真实健康判据 = 进程存活 + HTTP 响应（WebSocket 断开时代码自身会自动重连）。
+  // 健康判据 = HTTP 200（端口就绪即视为服务存活，不再依赖 pgrep 进程名匹配）。
+  // WebSocket 断开时机器人代码自身会重连，不作为重启依据。
   const botTag = bot.on === false ? '已关闭' :
                  (bot.lastConnectedAt ? '最后连接' + Math.round(age / 60000) + '分钟前' : '无连接记录');
-
-  const healthy = alive && httpOk;
-  const detail = '进程=' + (alive ? '活' : '死') +
-                 ' | HTTP=' + (httpOk ? 'OK' : 'FAIL') +
+  const detail = 'HTTP=' + (httpOk ? 'OK' : 'FAIL') +
                  ' | 机器人=' + botTag + ' | cfg.on=' + bot.on;
 
-  if (healthy) {
+  if (httpOk) {
     if (failCount > 0) log('✅ 服务恢复正常（连续失败计数已清零）');
     failCount = 0;
     if (ONCE) { console.log('HEALTHY ' + detail); return true; }
@@ -153,9 +168,8 @@ async function check() {
   log('⚠️ 自检异常（第 ' + failCount + '/' + FAIL_THRESHOLD + ' 次）' + detail);
   if (ONCE) { console.log('UNHEALTHY ' + detail); return false; }
 
-  if (failCount >= FAIL_THRESHOLD) {
-    restartServer();
-    failCount = 0;
+  if (failCount >= FAIL_THRESHOLD && !restarting) {
+    restartServer();   // 计数由 restartServer 在端口就绪后清零，避免反复重启死循环
   }
   return false;
 }
