@@ -23,6 +23,10 @@ const LYK = require('./libyingku');   // 影库求片：群友@机器人+剧名 
 
 const DATA_DIR = process.env.SYNC_DIR || path.join(__dirname, 'server-data');
 const CFG_FILE = path.join(DATA_DIR, 'qqbot.json');
+/* 硬禁用标志：DISABLE_FILE 存在即官方机器人永不连接（独立于 qqbot.json 的 on 开关），
+ * 即使有人误把 on 改回 true 也不会再刷屏。要恢复则删除该文件。 */
+const DISABLE_FILE = path.join(DATA_DIR, 'qqbot.disabled');
+function hardDisabled() { try { return fs.existsSync(DISABLE_FILE); } catch (e) { return false; } }
 const API = 'https://api.sgroup.qq.com';
 const INTENT_GROUP_C2C = 1 << 25;   // GROUP_AT_MESSAGE_CREATE / C2C_MESSAGE_CREATE 等
 const MAX_LOG = 500;
@@ -150,7 +154,7 @@ function wsSend(obj) {
 }
 
 function scheduleRetry() {
-  if (!cfg.on) return;
+  if (!cfg.on || hardDisabled()) return;
   if (retryTimer) return;
   retryTimer = setTimeout(function () {
     retryTimer = null;
@@ -164,7 +168,7 @@ function stopHeartbeat() {
 }
 
 function connect() {
-  if (!cfg.on || !cfg.appId || !cfg.secret) return;
+  if (!cfg.on || hardDisabled() || !cfg.appId || !cfg.secret) return;
   stopHeartbeat();
   fetchToken(true)
     .then(function (tok) { return gatewayUrl(); })
@@ -403,6 +407,68 @@ function boldNums(s) {
     .replace(/(\d+)\s*(个|集|天)/g, '**$1** $2');
 }
 
+/* 年份排序：用户规则「名字一样的基本就是同一个年份」——按片名统一年份，
+ * 避免同一部片的多个资源因文件名里的 K.2000 / 1982 等数字出现不同年份。 */
+let _yearCache = null;
+let _nameYear = {};   // 本次求片内构建：纯片名 -> 年份
+
+/* 提取纯片名：去年份、季号、技术词，用于同名聚合 */
+function baseName(s) {
+  let t = String(s || '')
+    .replace(/[（(《][^）)》]*[）)》]/g, '')
+    .replace(/第[一二三四五六七八九十\d]+季/g, '')
+    .replace(/[Ss]\d{1,2}[Ee]?\d{0,3}/g, '');
+  // 只保留开头的连续中文（纯中文名最可靠），如"霹雳游侠 第一季K.2000.1982.S01.1080" → "霹雳游侠"
+  const zh = t.match(/^[\s]*[\u4e00-\u9fa5]{2,}/);
+  if (zh) return zh[0].replace(/\s/g, '').toLowerCase();
+  // 非中文名：去技术串
+  return t.replace(/[\s._\-—·:：,，\[\]【】]/g, '')
+    .replace(/(蓝光原盘|中文字幕|国语|粤语|全集|电影版|剧场版|WEB|BluRay|REMUX|HDR|4K|1080p|2160p|\d{3,}).*$/i, '')
+    .trim().toLowerCase();
+}
+/* 单条提取年份（括号年份优先，其次标题年份，再 TMDB 缓存） */
+function extractYear(it) {
+  if (!it) return 0;
+  const bracket = String(it.year || '') + ' ' + String(it.title || '') + ' ' + String(it.grp || '');
+  const bm = bracket.match(/[（(《](19\d{2}|20\d{2})[)）》]/);
+  if (bm) { const n = parseInt(bm[1], 10); if (n >= 1900 && n <= new Date().getFullYear() + 1) return n; }
+  const ys = [];
+  for (const p of [it.year, it.title, it.grp]) {
+    if (!p) continue;
+    const found = String(p).match(/\b(19\d{2}|20\d{2})\b/g);
+    if (found) found.forEach(function (y) { const n = parseInt(y, 10); if (n >= 1900 && n <= new Date().getFullYear() + 1) ys.push(n); });
+  }
+  if (ys.length) return Math.max.apply(null, ys);
+  try {
+    if (!_yearCache) _yearCache = JSON.parse(fs.readFileSync('/workspace/求片目录-tmdb缓存.json', 'utf8'));
+    const c = _yearCache[String(it.title || '').replace(/（.*?）|\(.*?\)/g, '').trim()];
+    if (c && c.date) { const y = parseInt(String(c.date).slice(0, 4), 10); if (y >= 1900) return y; }
+  } catch (e) {}
+  return 0;
+}
+/* 为本次求片的条目构建"片名->年份"统一映射：同名片取出现最多的年份，平局取最新 */
+function buildNameYear(items) {
+  _nameYear = {};
+  const votes = {};
+  for (const it of items) {
+    const bn = baseName(it.title || it.grp || '');
+    const y = extractYear(it);
+    if (!bn || !y) continue;
+    (votes[bn] = votes[bn] || {})[y] = (votes[bn][y] || 0) + 1;
+  }
+  for (const bn in votes) {
+    const entries = Object.keys(votes[bn]).map(function (y) { return { y: parseInt(y, 10), n: votes[bn][y] }; });
+    entries.sort(function (a, b) { return b.n - a.n || b.y - a.y; });   // 票数多优先，平局取新
+    _nameYear[bn] = entries[0].y;
+  }
+}
+function yearOfItem(it) {
+  if (!it) return 0;
+  const bn = baseName(it.title || it.grp || '');
+  if (bn && _nameYear[bn]) return _nameYear[bn];   // 同名片统一年份
+  return extractYear(it);
+}
+
 /* 体积字符串 → 字节数（用于按大小排序）。解析不出返回 0（视为未知，排序时靠后）。 */
 function sizeToBytes(s) {
   const m = String(s || '').match(/([\d.]+)\s*(B|KB|MB|GB|TB)/i);
@@ -579,8 +645,10 @@ function fmtNotify(list, mode) {
   return parts.join('\n\n');
 }
 
-/* 定时撤回：求片反馈发出后 90 秒自动撤回（QQ 官方 DELETE /v2/groups/{gid}/messages/{mid}） */
+/* 定时撤回：已禁用（用户自己的群，消息不撤回）。
+ * 原来求片/转存反馈会在 90 秒后自动撤回，这里统一关闭。 */
 function scheduleRecall(gid, messageId, delayMs) {
+  return;   // 全局禁用自动撤回
   if (!gid || !messageId) return;
   setTimeout(async function () {
     try {
@@ -1071,7 +1139,7 @@ async function onMessage(type, d) {
           });
         }
         // 扩充源：不太灵站点磁力（模糊搜索——搜出几部剧就推几部，每部按剧分组）
-        // 仅"明确要磁力"时才查；无网盘兜底的情况在网盘源查完后补查
+        // 本地库 + 在线库磁力全部查询（与网盘一起推送，由 searchMagnetsGrouped 聚合去重）
         let magnetQueried = false;
         async function queryMagnets() {
           if (magnetQueried) return;
@@ -1089,7 +1157,8 @@ async function onMessage(type, d) {
             });
           } catch (e) { /* 磁力补充失败静默 */ }
         }
-        if (wantMagnet) await queryMagnets();
+        // 用户规则：本地库+在线库的网盘链接和磁力链接全部推送，无需带"磁力"二字
+        await queryMagnets();
 
         // 扩充源：不太灵站点网盘链接（115/夸克/光鸭/迅雷等，全部取）
         try {
@@ -1127,21 +1196,27 @@ async function onMessage(type, d) {
           });
         } catch (e) { /* 大包索引失败静默 */ }
 
-        // 明确要磁力 → 只发磁力，丢弃网盘；默认 → 只发网盘，无网盘时提示如何求磁力
-        if (wantMagnet) netdisk.length = 0;        // 求片带"磁力"：只给磁力链接
-        else if (netdisk.length) magnets.length = 0;   // 默认：有网盘就不发磁力
-        const noNetdisk = netdisk.length === 0;   // 供反馈分支决定是否提示磁力求片方法
+        // 用户规则：网盘 + 磁力全部推送，不再丢弃任何一组
+        // （wantMagnet 仅用于"未找到"分支的提示文案区分）
+        const noNetdisk = netdisk.length === 0;
 
-        // 网盘按大小升序（大小未知排最后）；磁力按网站更新时间降序（最新在前，对应集数更新顺序）
+        // 用户规则：按年份降序，最新上映的排前面；同年份再按大小升序 / 更新时间降序
         const bySize = function (a, b) {
           const sa = sizeToBytes(a.size), sb = sizeToBytes(b.size);
           if (!sa && !sb) return 0;
-          if (!sa) return 1;      // 未知大小排后面
+          if (!sa) return 1;
           if (!sb) return -1;
           return sa - sb;
         };
-        const byDate = function (a, b) {
-          return String(b.date || '').localeCompare(String(a.date || ''));   // 更新时间降序
+        const byYearSize = function (a, b) {
+          const ya = yearOfItem(a), yb = yearOfItem(b);
+          if (ya !== yb) return yb - ya;      // 年份降序（新在前，无年份0排最后）
+          return bySize(a, b);
+        };
+        const byYearDate = function (a, b) {
+          const ya = yearOfItem(a), yb = yearOfItem(b);
+          if (ya !== yb) return yb - ya;      // 年份降序
+          return String(b.date || '').localeCompare(String(a.date || ''));   // 同年份按更新时间降序
         };
         // 磁力按 btih 去重：同一资源可能被影库和不太灵同时返回，只保留信息更全的一条
         // （不太灵带 date/画质/大小，优先；影库"QQ群收录"信息少，遇到重复时剔除）
@@ -1164,8 +1239,10 @@ async function onMessage(type, d) {
         });
         magnets.length = 0;
         dedupMagnets.forEach(function (m) { magnets.push(m); });
-        netdisk.sort(bySize);
-        magnets.sort(byDate);
+        // 构建片名→年份统一映射（同名片同年份），供排序使用
+        buildNameYear(netdisk.concat(magnets));
+        netdisk.sort(byYearSize);
+        magnets.sort(byYearDate);
 
         // 求片反馈：网盘（精确·大小升序）+ 磁力（模糊·按剧分组·每组更新时间降序），带序号
         const askGroup = cfg.askGroup || cfg.pushGroup;
@@ -1173,13 +1250,18 @@ async function onMessage(type, d) {
         if (netdisk.length) {
           groups.push({ label: '### 📦 网盘链接 · ' + netdisk.length + ' 个', items: netdisk, type: 'netdisk' });
         }
-        // 磁力按剧分组：每组一个标题，让人一眼看出搜出几部剧
+        // 磁力按剧分组：每组一个标题，让人一眼看出搜出几部剧；组按年份降序（新剧在前）
         if (magnets.length) {
           const grpMap = {};
           magnets.forEach(function (m) { const k = m.grp || '其他'; (grpMap[k] = grpMap[k] || []).push(m); });
-          const totalG = Object.keys(grpMap).length;
+          const groupNames = Object.keys(grpMap).sort(function (a, b) {
+            const ya = yearOfItem({ title: a }), yb = yearOfItem({ title: b });
+            if (ya !== yb) return yb - ya;
+            return grpMap[b].length - grpMap[a].length;   // 同年份按资源数降序
+          });
+          const totalG = groupNames.length;
           let gi = 0;
-          for (const gname of Object.keys(grpMap)) {
+          for (const gname of groupNames) {
             gi++;
             groups.push({
               label: '### 🧲 ' + gname + ' · ' + grpMap[gname].length + ' 个〔剧 ' + gi + '/' + totalG + '〕',
@@ -1222,13 +1304,8 @@ async function onMessage(type, d) {
           const card = '## 🎬 求片反馈\n\n' + banner + out.join('\n');
           mirrorToPushGroup(card, null, null, true, askGroup, true, 90000);   // 求片反馈90秒后自动撤回
         } else {
-          // 无网盘链接：不自动发磁力，提示用户如何明确求磁力
-          const tip = wantMagnet
-            ? ('📚 未找到《' + name + '》的磁力链接')
-            : ('📚 未找到《' + name + '》的网盘链接\n\n' +
-               '如需磁力链接，请这样 @我求片：\n' +
-               '> ' + name + ' 磁力\n\n' +
-               '（在剧名后加「磁力」二字，我就会搜索磁力链接）');
+          // 网盘和磁力都没找到
+          const tip = '📚 未找到《' + name + '》的资源（网盘和磁力都没有）';
           mirrorToPushGroup(tip, '🎬 求片反馈', null, true, askGroup, false, 90000);   // 90秒后撤回
         }
       }
@@ -1276,10 +1353,20 @@ async function onMessage(type, d) {
         try { r = await L115.saveShare({ share_code: lk.share_code, receive_code: lk.receive_code, skipIso: !forceIso && cfg.skipIso, skipTs: cfg.skipTs, skipNoTitle: cfg.skipNoTitle, minVideoSize: cfg.minVideoSize, minYear: cfg.minYear, movieDays: cfg.movieDays, tvDays: cfg.tvDays, videoOnly: videoOnly, maxShareSize: maxShareSize, autoRename: cfg.autoRename, stockDedup: cfg.stockDedup }); break; }
         catch (e) {
           failMsg = String(e.message);
-          if (!/HTTP 40[35]/.test(failMsg)) break;   /* 非限流错误不再重试 */
+          if (!/HTTP (40[35]|429|418)/.test(failMsg)) break;   /* 非限流错误不再重试 */
         }
       }
-      if (r && r.saved === 0 && r.oversize > 0) {
+      if (r && (r.releaseRejected || r.doubanRejected)) {
+        /* 严格规则：上映日期不符 / 不在豆瓣片单 → 整包跳过，记 done 防重复 */
+        cfg.done[lk.share_code] = Date.now();
+        pruneDone();
+        save();
+        const why = r.releaseRejected
+          ? ('上映日期不符规则（' + (r.releaseReason || r.releaseDate || '超期') + '）')
+          : ('不在豆瓣热门片单（' + (r.doubanReason || '') + '）');
+        log('info', '严格规则跳过：' + why, r.title || lk.share_code);
+        skipList.push('⏭️ ' + shortTitle(r.title || lk.share_code) + '\n　' + why + '，已按规则跳过');
+      } else if (r && r.saved === 0 && r.oversize > 0) {
         /* 超大包：整个分享超过大小上限，跳过 */
         cfg.done[lk.share_code] = Date.now();
         pruneDone();
@@ -1295,12 +1382,13 @@ async function onMessage(type, d) {
         let nl = '⏭️ ' + shortTitle(r.title || lk.share_code) + '\n　文件名未包含影视名称（' + r.noTitle + ' 个视频 · ' + L115.fmtSize(r.noTitleSize) + '），无法归档，已按规则跳过';
         if (r.noTitleSample && r.noTitleSample.length) nl += '\n　　↳ ' + briefNames(r.noTitleSample, r.noTitle, 80);
         skipList.push(nl);
-      } else if (r && r.saved === 0 && (r.skipped > 0 || r.tsSkipped > 0 || r.smallSkipped > 0 || r.videoOnly > 0 || r.yearSkipped > 0 || r.unfriendly > 0 || r.incomplete > 0 || r.stockDup > 0)) {
+      } else if (r && r.saved === 0 && (r.skipped > 0 || r.tsSkipped > 0 || r.smallSkipped > 0 || r.videoOnly > 0 || r.fmtSkipped > 0 || r.yearSkipped > 0 || r.unfriendly > 0 || r.incomplete > 0 || r.stockDup > 0)) {
         /* 全部为 ISO 原盘 / TS 视频流 / 非视频文件：记 done 防重复处理，提示跳过（不记 fail） */
         cfg.done[lk.share_code] = Date.now();
         pruneDone();
         save();
         const parts = [];
+        if (r.fmtSkipped > 0) parts.push('非 mkv/mp4 格式 ' + r.fmtSkipped + ' 个');
         if (r.skipped > 0) parts.push('ISO 原盘 ' + r.skipped + ' 个 · ' + L115.fmtSize(r.skippedSize));
         if (r.tsSkipped > 0) parts.push('TS 视频 ' + r.tsSkipped + ' 个 · ' + L115.fmtSize(r.tsSkippedSize));
         if (r.smallSkipped > 0) parts.push('小体积视频 ' + r.smallSkipped + ' 个 · ' + L115.fmtSize(r.smallSkippedSize));
@@ -1312,7 +1400,7 @@ async function onMessage(type, d) {
         const skipReason = '全部被过滤（' + parts.join('，') + '），已按规则跳过';
         log('info', '已全部跳过：' + skipReason, r.title || lk.share_code);
         skipList.push('⏭️ ' + shortTitle(r.title || lk.share_code) + '\n　' + skipReason);
-      } else if (r) {
+      } else if (r && r.saved > 0) {
         cfg.done[lk.share_code] = Date.now();
         pruneDone();
         save();
@@ -1360,6 +1448,16 @@ async function onMessage(type, d) {
           if (r.stockDupSample && r.stockDupSample.length) line += '\n　　↳ ' + briefNames(r.stockDupSample, r.stockDup);
         }
         okList.push(line);
+      } else if (r && r.saved === 0) {
+        /* 兜底：saveShare 正常返回但 0 文件（如全部非 mkv/mp4 被格式过滤光）→ 跳过，不算成功、不算失败 */
+        cfg.done[lk.share_code] = Date.now();
+        pruneDone();
+        save();
+        let why = '';
+        if (r.fmtSkipped > 0) why = '全部非 mkv/mp4 格式（' + r.fmtSkipped + ' 个已剔除）';
+        else if (r.releaseReason) why = '上映日期不符规则（' + r.releaseReason + '）';
+        log('info', '无可转存文件，已跳过：' + (why || '无符合条件的文件'), r.title || lk.share_code);
+        skipList.push('⏭️ ' + shortTitle(r.title || lk.share_code) + '\n　' + (why || '没有符合规则的文件') + '，已按规则跳过');
       } else {
         delete cfg.done[lk.share_code];   /* 失败回滚占位：允许用户重发重试 */
         save();
@@ -1427,6 +1525,7 @@ function mask(s) { s = String(s || ''); return s.length <= 6 ? s.replace(/.(?=.{
 function status() {
   return {
     on: cfg.on,
+    hardDisabled: hardDisabled(),
     appId: mask(cfg.appId),
     botQq: cfg.botQq,
     groups: cfg.groups.length,
@@ -1482,9 +1581,9 @@ function setConfig(body) {
     log('info', '已清除 done 记录：' + body.clearDone.join(','), '');
   }
   if (body.maxShareSize != null) cfg.maxShareSize = Number(body.maxShareSize) || 0;   // 0 = 不限
-  if (body.on != null) cfg.on = body.on === true;
+  if (body.on != null && !hardDisabled()) cfg.on = body.on === true;   // 硬禁用时忽略开机请求
   save();
-  if (cfg.on) {
+  if (cfg.on && !hardDisabled()) {
     retryDelay = 3000;
     /* 先关旧连接再连，避免旧 ws 未断时出现双连接、消息重复处理 */
     stopHeartbeat();
@@ -1497,7 +1596,7 @@ function setConfig(body) {
 
 function start() {
   load();
-  if (cfg.on) connect();
+  if (cfg.on && !hardDisabled()) connect();
   setInterval(function () { flushNotify().catch(function () {}); }, 60000);   // 每分钟看一眼：有事件且距上次推送 ≥3 分钟就发
   /* 每日汇总：每 10 分钟检查一次是否到点（默认21点），当天只发一次 */
   setInterval(function () { maybeDailySummary().catch(function () {}); }, 10 * 60000);
