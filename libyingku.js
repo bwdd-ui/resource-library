@@ -340,17 +340,19 @@ function lookupPkgIndex(name, limit) {
 /* 联网(TMDB)判断片名是否符合求片范围：剧/电影上映在最近 days 天内；更新中动漫放行。
  * 返回 {ok, reason, date, isAnime}。查不到/异常 → 放行（不误杀）。带缓存。 */
 const recentCache = {};
+const RECENT_TTL = 12 * 3600 * 1000;   // 12小时过期：上映窗口判断是时间敏感的，不能永久缓存
 async function tmdbRecentOk(name, days) {
   days = days || 365;
   const ck = String(name).trim().toLowerCase() + '|' + days;
-  if (recentCache[ck]) return recentCache[ck];
+  const hit = recentCache[ck];
+  if (hit && hit.at && (Date.now() - hit.at < RECENT_TTL)) return hit.val;
   const c = ykCfg();
   if (!c) return { ok: true, reason: '无配置' };
   let out = { ok: true, reason: '放行' };
   try {
     const d = await ykGet(c, '/api/tmdb/search?q=' + encodeURIComponent(String(name).trim()) + '&media_type=multi');
     const rs = (d && d.results) || [];
-    if (!rs.length) { recentCache[ck] = out; return out; }
+    if (!rs.length) { recentCache[ck] = { at: Date.now(), val: out }; return out; }
     const needle = String(name).trim().replace(/\s+/g, '').toLowerCase();
     let pick = rs[0];
     for (const r of rs) {
@@ -382,7 +384,7 @@ async function tmdbRecentOk(name, days) {
       out = { ok: ok, reason: ok ? 'OK' : (date.slice(0, 4) + '年超期'), date: date, isAnime: isAnime };
     }
   } catch (e) { out = { ok: true, reason: 'TMDB异常放行' }; }
-  recentCache[ck] = out;
+  recentCache[ck] = { at: Date.now(), val: out };
   return out;
 }
 
@@ -473,6 +475,7 @@ module.exports = {
   cleanTitle: cleanTitle,
   hasChinese: hasChinese,
   lookupLinks: lookupLinks,
+  tmdbRecentOk: tmdbRecentOk,   // 联网(TMDB 代理)按上映日期判断是否在最近 N 天内
   lookupLocalIndex: lookupLocalIndex,
   lookupPkgIndex: lookupPkgIndex,
   save: save,
