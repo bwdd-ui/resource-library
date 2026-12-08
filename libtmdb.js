@@ -143,7 +143,7 @@ async function lookup(title) {
   const ckey = name.toLowerCase();
   const hit = cache[ckey];
   if (hit && (Date.now() - (hit.at || 0) < CACHE_TTL) && hit.year) {
-    return { year: hit.year, title: hit.title || name, id: hit.id, source: 'cache' };
+    return { year: hit.year, date: hit.date || '', title: hit.title || name, id: hit.id, source: 'cache' };
   }
   try {
     const q = encodeURIComponent(name);
@@ -159,12 +159,12 @@ async function lookup(title) {
       const date = r.first_air_date || r.release_date || '';
       const y = parseInt(String(date).slice(0, 4), 10);
       if (y >= 1960 && y <= 2049) {
-        best = { year: y, title: r.name || r.title || name, id: r.id, source: 'tmdb-' + type };
+        best = { year: y, date: date, title: r.name || r.title || name, id: r.id, source: 'tmdb-' + type };
         break;
       }
     }
     if (!best) return null;
-    cache[ckey] = { year: best.year, title: best.title, id: best.id, at: Date.now() };
+    cache[ckey] = { year: best.year, date: best.date || '', title: best.title, id: best.id, at: Date.now() };
     cacheDirty = true;
     return best;
   } catch (e) {
@@ -182,8 +182,24 @@ async function yearFor(title) {
   return info.year;
 }
 
+/* 供转存/离线调用：返回影视上映日期距今天数（正数=已上映N天）。
+ * 查不到返回 null（放行，不误杀）；续作/多季用首季上映日仅供参考。
+ * 返回 { date:'YYYY-MM-DD', days:距今天数, ok:是否在 maxDays 内 } */
+async function releaseDate(title, maxDays) {
+  if (!enabled()) return null;
+  const info = await lookup(title);
+  if (!info || !info.date) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(info.date);
+  if (!m) return null;
+  const ts = Date.UTC(+m[1], +m[2] - 1, +m[3]);
+  if (!ts || ts > Date.now() + 30 * 86400000) return null;   // 无效或未来太远，放行
+  const days = Math.floor((Date.now() - ts) / 86400000);
+  const md = Number(maxDays) || 0;
+  return { date: info.date, days: days, ok: md > 0 ? (days >= 0 && days <= md) : true, title: info.title };
+}
+
 module.exports = {
   load: load, enabled: enabled, extractTitle: extractTitle, isSequel: isSequel,
-  lookup: lookup, yearFor: yearFor, saveCache: saveCache,
+  lookup: lookup, yearFor: yearFor, releaseDate: releaseDate, saveCache: saveCache,
   _api: API
 };
