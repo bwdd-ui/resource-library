@@ -1808,16 +1808,17 @@ async function processItem(code, title) {
   const releaseDays = Number(cfg.monitor && cfg.monitor.releaseDays) || 0;
   const isAnime = isAnimeShare(title, (dj.data.all_seeds || []).map(function (s) { return { name: s.zname || s.name || '' }; }));
   if (releaseDays > 0) {
-    let rejected = false, reason = '';
+    let rejected = false, reason = '', rDate = '', rAge = null;
     if (isAnime) {
       // 动漫：用详情/种子更新时间判断「最近还有更新」
       const upd = String(dj.data.seed_updated_at || dj.data.updated_at || dj.data.created_at || '');
       const um = upd.match(/(\d{4})-(\d{2})-(\d{2})/);
       if (um) {
+        rDate = upd.slice(0, 10);
         const updTs = new Date(+um[1], +um[2] - 1, +um[3]).getTime();
-        const ageDays = Math.floor((Date.now() - updTs) / 86400000);
-        if (ageDays > releaseDays) { rejected = true; reason = '种子更新 ' + upd.slice(0, 10) + '（' + ageDays + '天前，超' + releaseDays + '天）'; }
-        else if (ageDays < -7) { rejected = true; reason = '种子更新时间在未来（' + upd.slice(0, 10) + '）'; }
+        rAge = Math.floor((Date.now() - updTs) / 86400000);
+        if (rAge > releaseDays) { rejected = true; reason = '种子更新 ' + rDate + '（' + rAge + '天前，超' + releaseDays + '天）'; }
+        else if (rAge < -7) { rejected = true; reason = '种子更新时间在未来（' + rDate + '）'; }
       } else {
         // 【严格】动漫无更新时间 → 无法确认"最近还有更新" → 不离线
         rejected = true; reason = '无种子/详情更新时间，无法确认最近是否更新';
@@ -1825,15 +1826,16 @@ async function processItem(code, title) {
     } else {
       // 非动漫（电影/电视剧）：上映日期窗口（严格：无日期/异常日期也不离线）
       const rr = releaseWithin(dj.data, releaseDays);
+      rDate = (rr && (rr.date || rr.year)) || ''; rAge = (rr && rr.ageDays != null) ? rr.ageDays : null;
       if (!rr.ok) {
         rejected = true;
-        reason = rr.reason ? (rr.reason + (rr.date ? '（' + rr.date + '）' : ''))
-                           : ('上映 ' + (rr.date || rr.year || '?') + '（' + (rr.ageDays || '?') + '天前）');
+        reason = rr.reason ? (rr.reason + (rDate ? '（' + rDate + '）' : ''))
+                           : ('上映 ' + (rDate || '?') + '（' + (rAge != null ? rAge : '?') + '天前）');
       }
     }
     if (rejected) {
       log('info', (isAnime ? '动漫' : '') + reason + ' 超出 ' + releaseDays + ' 天窗口，不离线', title);
-      notify('release_skip', { title: title, reason: reason, window: releaseDays, anime: isAnime });
+      notify('release_skip', { title: title, reason: reason, date: rDate, ageDays: rAge, window: releaseDays, anime: isAnime });
       cfg.seen[code] = Date.now(); pruneSeen();   // 记为已处理，避免每轮重复判断
       return 0;
     }
