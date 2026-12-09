@@ -110,6 +110,22 @@ function normalizeRoman(s) {
   return String(s || '').replace(/[Ⅰ-Ⅻⅰ-ⅻ]/g, function (c) { return map[c] || c; });
 }
 /* 与 Python 提取脚本一致的指纹生成：片名|年份|SxxExx（电影为 MOVIE） */
+/* 与目录树 build-stock-from-tree.js 的 norm() 完全一致的片名清洗——
+ * 关键：删掉方括号/书名号/圆括号及其【内容】（字幕组标记、双语别名、特效字幕等），
+ * 否则「野兽之心[中文字幕+特效字幕].Heart.of.the.Beast.2026」会生成超长片名匹配不上存量的「野兽之心」。 */
+function stockNorm(title) {
+  let b = String(title || '').split('/').pop().trim();
+  b = b.replace(/\[[^\]]*\]/g, ' ').replace(/【[^】]*】/g, ' ').replace(/《[^》]*》/g, ' ')
+       .replace(/\([^)]*\)/g, ' ').replace(/（[^）]*）/g, ' ').replace(/\{[^\}]*\}/g, ' ');
+  b = b.replace(/\b(19[6-9]\d|20[0-4]\d)\b/g, ' ');
+  b = b.replace(/\bS\d{1,2}\s*E\d{1,3}\b/gi, ' ');
+  b = b.replace(/第\s*\d+\s*[集话期季部]/g, ' ');
+  b = b.replace(/全\s*\d+\s*[集期]/g, ' ');
+  b = b.replace(/\b(2160|1080|720|480)p\b/gi, ' ');
+  b = b.replace(/\b\d+fps\b/gi, ' ');
+  return b.replace(/[\s._\-—·,，:：;；!！?？'"“”]+/g, '').toLowerCase();
+}
+
 function stockFingerprint(name) {
   let base = String(name || '').split('/').pop().trim();
   base = base.replace(/\.[a-z0-9]{2,4}$/i, '');
@@ -121,15 +137,33 @@ function stockFingerprint(name) {
   if (m) se = 'S' + String(parseInt(m[1], 10)).padStart(2, '0') + 'E' + String(parseInt(m[2], 10)).padStart(2, '0');   // 与目录树指纹库一致（E2位）
   else {
     const m2 = base.match(/第\s*(\d{1,3})\s*集/);
-    if (m2) se = 'E' + String(parseInt(m2[1], 10)).padStart(3, '0');
+    if (m2) se = 'E' + String(parseInt(m2[1], 10)).padStart(2, '0');   // E2位，与目录树一致
   }
-  let title = base.slice(0, ym.index);
-  title = title.replace(/\{tmdb-\d+\}/gi, '');
-  title = title.replace(/[\s._\-—·,，:：;；!！?？'"《》\[\]【】()（）{}]+/g, '');
-  title = title.toLowerCase();
-  title = normalizeRoman(title);   // 罗马数字归一化：ⅱ→ii，避免库里「ⅱ」与文件名「II」不匹配
+  // 用与目录树一致的 norm 清洗片名（删除标签内容/年份/分辨率后取主体）
+  let title = stockNorm(base);
+  title = normalizeRoman(title);   // 罗马数字归一化：ⅱ→ii
   if (!title) return null;
   return title + '|' + year + '|' + se;
+}
+
+/* 存量指纹命中判断：生成多个候选指纹，任一命中即算已有。
+ * 候选①：完整 norm 片名（与原逻辑一致）
+ * 候选②：开头中文片名主体——应对「野兽之心[中文字幕].Heart.of.the.Beast.2026」这种
+ *         中文名后跟英文别名的情况，存量的干净片名是「野兽之心」。 */
+function stockFingerprintHit(name, stock) {
+  if (!stock || !stock.size) return false;
+  const fp = stockFingerprint(name);
+  if (!fp) return false;
+  if (stock.has(fp)) return true;
+  const parts = fp.split('|');
+  const title = parts[0] || '';
+  // 取开头连续中文主体（≥2字），遇到英文/数字即停
+  const zh = title.match(/^[\u4e00-\u9fa5]{2,}/);
+  if (zh && zh[0] !== title) {
+    const alt = zh[0] + '|' + parts[1] + '|' + parts[2];
+    if (stock.has(alt)) return true;
+  }
+  return false;
 }
 
 /* ---------------- 存取 ---------------- */
@@ -1361,8 +1395,7 @@ async function saveShare(url, pid) {
     if (stock && stock.size) {
       stockDupFiles = walk.files.filter(function (f) {
         if (!isVideoFile(f)) return false;
-        const fp = stockFingerprint(f.name);
-        return fp && stock.has(fp);
+        return stockFingerprintHit(f.name, stock);
       });
       if (stockDupFiles.length) {
         const drop = {};
@@ -1660,8 +1693,7 @@ async function processItem(code, title) {
   seeds = seeds.filter(function (s) {
     const nm = String(s.zname || s.name || '');
     if (!stock || !stock.size) return true;
-    const fp = stockFingerprint(nm);
-    if (fp && stock.has(fp)) { log('info', '存量已有，跳过离线：' + nm.slice(0, 50), title); return false; }
+    if (stockFingerprintHit(nm, stock)) { log('info', '存量已有，跳过离线：' + nm.slice(0, 50), title); return false; }
     return true;
   });
   if (!seeds.length) { log('info', '所有种子均已在存量目录树中，跳过', title); return 0; }
