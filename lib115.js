@@ -55,6 +55,16 @@ const STOCK_FILE = path.join(DATA_DIR, 'stock-fingerprints.json');
  * 库里已有的片 → 正常执行365天时间窗；库里没有的新片 → 豁免365天时间窗。
  * 只存归一化片名，不存年份，判断更宽松（宁可当已有，不轻易豁免）。 */
 const FILM_STOCK_FILE = path.join(DATA_DIR, '115片级存量.json');
+/* 本地增量存量：每次转存/离线成功后实时写入，和目录树存量一起作为去重基准，
+ * 解决目录树两次导出之间新保存资源被重复保存的问题。 */
+const LOCAL_STOCK_FILE = path.join(DATA_DIR, '本地增量存量.json');
+/* 读取本地增量存量（与目录树存量合并）：{ films:[片名norm], fps:[指纹] } */
+function loadLocalStock() {
+  try {
+    const o = JSON.parse(fs.readFileSync(LOCAL_STOCK_FILE, 'utf8'));
+    return { films: new Set((o.films || []).map(String)), fps: new Set((o.fps || []).map(String)) };
+  } catch (e) { return { films: new Set(), fps: new Set() }; }
+}
 let filmStock = null;
 function loadFilmStock() {
   if (filmStock) return filmStock;
@@ -63,26 +73,31 @@ function loadFilmStock() {
     const arr = JSON.parse(fs.readFileSync(FILM_STOCK_FILE, 'utf8'));
     (arr || []).forEach(function (x) { if (x && x.t) filmStock.add(String(x.t).toLowerCase()); });
   } catch (e) { filmStock = new Set(); }
+  // 合并本地增量（本次会话新保存的）
+  loadLocalStock().films.forEach(function (t) { filmStock.add(t.toLowerCase()); });
   return filmStock;
 }
 /* 判断分享标题里的片名是否在115存量里（片级）。
  * 归一化：去技术标记/年份/集号/括号，只留片名主体，与片级存量集合比对。
  * 命中（库里已有这部片）→ 返回 true（正常执行365天）；未命中 → false（豁免365天）。
  * 取不到片名时保守返回 true（当已有，不轻易豁免）。 */
-function isFilmInStock(title) {
-  const set = loadFilmStock();
-  if (!set.size) return true;   // 存量库没加载成功 → 保守不豁免
+/* 片名归一化（片级存量/增量共用）：去广告标签/年份/集号/技术标记，只留片名主体 */
+function filmNorm(title) {
   let base = String(title || '').split('/').pop().trim();
-  // 先删方括号/书名号及其「内容」（字幕组/网站标记如[BBTTBA.COM]【独家】《...》），不是只删括号字符
   base = base.replace(/\[[^\]]*\]/g, ' ').replace(/【[^】]*】/g, ' ').replace(/《[^》]*》/g, ' ')
              .replace(/\([^)]*\)/g, ' ').replace(/（[^）]*）/g, ' ').replace(/\{[^}]*\}/g, ' ');
   base = base.replace(/\b(19[6-9]\d|20[0-4]\d)\b/g, ' ');
   base = base.replace(/\bS\d{1,2}\s*E\d{1,3}\b/gi, ' ');
   base = base.replace(/第\s*\d+\s*[集话期季部]/g, ' ');
-  base = base.replace(/全\s*\d+\s*[集期]/g, ' ');          // 全30集
-  base = base.replace(/\b(2160|1080|720|480)p\b/gi, ' ');  // 分辨率
+  base = base.replace(/全\s*\d+\s*[集期]/g, ' ');
+  base = base.replace(/\b(2160|1080|720|480)p\b/gi, ' ');
   base = base.replace(/\b\d+fps\b/gi, ' ');
-  const norm = base.replace(/[\s._\-—·,，:：;；!！?？'"“”]+/g, '').toLowerCase();
+  return base.replace(/[\s._\-—·,，:：;；!！?？'"“”]+/g, '').toLowerCase();
+}
+function isFilmInStock(title) {
+  const set = loadFilmStock();
+  if (!set.size) return true;   // 存量库没加载成功 → 保守不豁免
+  const norm = filmNorm(title);
   if (!norm) return true;
   if (set.has(norm)) return true;
   // 片名互相包含（容忍副标题/季差异）：仅在片名足够长时判断，避免单字误命中
@@ -101,9 +116,31 @@ function loadStock() {
   try {
     const arr = JSON.parse(fs.readFileSync(STOCK_FILE, 'utf8'));
     stockSet = new Set(arr);
-    log('info', '存量去重指纹库已加载：' + stockSet.size + ' 条', '');
   } catch (e) { stockSet = new Set(); log('warn', '存量指纹库加载失败（去重关闭）：' + e.message, ''); }
+  // 合并本地增量指纹
+  loadLocalStock().fps.forEach(function (f) { stockSet.add(f); });
+  log('info', '存量去重指纹库已加载（含本地增量）：' + stockSet.size + ' 条', '');
   return stockSet;
+}
+
+/* 保存成功后把资源登记到本地增量存量（片级 + 文件指纹级），并同步内存，供后续去重立即生效。
+ * title: 片名/分享标题；files: 实际保存的文件（含 name），可为空（仅登记片级）。 */
+function addToLocalStock(title, files) {
+  const norm = filmNorm(title);
+  if (!norm) return;
+  const cur = loadLocalStock();
+  cur.films.add(norm);
+  (files || []).forEach(function (f) {
+    const fp = stockFingerprint(String(f && f.name || ''));
+    if (fp) cur.fps.add(fp);
+  });
+  try {
+    fs.writeFileSync(LOCAL_STOCK_FILE, JSON.stringify({ films: Array.from(cur.films), fps: Array.from(cur.fps), at: Date.now() }));
+  } catch (e) { log('warn', '本地增量存量写入失败：' + e.message, ''); return; }
+  // 同步内存 Set（若已加载），立即生效
+  if (filmStock) filmStock.add(norm.toLowerCase());
+  if (stockSet) cur.fps.forEach(function (f) { stockSet.add(f); });
+  log('info', '本地增量存量已更新：' + norm + '（+' + (files || []).length + ' 文件）', String(title).slice(0, 40));
 }
 /* 罗马数字归一化：Unicode 罗马数字 Ⅰ-Ⅻ → 小写字母（Ⅱ→ii），
  * 解决库里「斗罗大陆ⅱ」与文件名「斗罗大陆II」匹配不上的问题。 */
@@ -1524,6 +1561,8 @@ async function saveShare(url, pid) {
     saved += Number(j.data && j.data.recv_file_count) || 0;
   }
   ret.saved = saved;
+  // 保存成功 → 登记到本地增量存量（与目录树存量一起用于后续去重）
+  if (saved > 0) { try { addToLocalStock(walk.title, walk.files); } catch (e) {} }
   /* 转存后自动规范化命名（与 Symedia 分工）：
    * 只改「文件名还保持转存时原样」的文件——若 Symedia 已抢先改名/移动，原文件名不在目录里，自动跳过不碰。
    * 转存的文件原始名 = walk.files（过滤后的那一批）的 name，已存进 transferredNames。 */
@@ -2077,6 +2116,8 @@ async function watchTick(manual) {
         delete cfg.watch[k];
         out.done++;
         notify('offline_done', { title: w.title, name: doneName || w.pickedName });
+        // 离线成功 → 登记到本地增量存量（片级 + 该集指纹）
+        try { addToLocalStock(w.title, [{ name: doneName || w.pickedName || w.title }]); } catch (e) {}
         log('ok', '离线完成' + (vanished && !anyDone ? '（任务已从离线列表移出，按完成处理）' : '') + '，同集备选观察结束', w.title);
         continue;
       }
@@ -2460,6 +2501,7 @@ module.exports = {
   setSiteToken: setSiteToken, unbind: unbind, status: status,
   tick: tick, watchTick: watchTick, watchRegister: watchRegister, dirList: dirList, addTask: addTask,
   cleanupArchive: cleanupArchive, deleteFiles: deleteFiles, searchMagnets: searchMagnets, searchMagnetsGrouped: searchMagnetsGrouped, searchNetdisks: searchNetdisks,
+  addToLocalStock: addToLocalStock, isFilmInStock: isFilmInStock, stockFingerprintHit: stockFingerprintHit,
   searchMagnetsLocal: searchMagnetsLocal,
   pickBest: pickBest, isIsoSeed: isIsoSeed, isIsoFile: isIsoFile, isVideoFile: isVideoFile, isTsFile: isTsFile, hasTitleInName: hasTitleInName, yearsInText: yearsInText, isAnimeShare: isAnimeShare, epKey: epKey, releaseWithin: releaseWithin,
   siteExp: siteTokenExp, ensureSiteToken: ensureSiteToken, siteApiGated: siteApiGated,
