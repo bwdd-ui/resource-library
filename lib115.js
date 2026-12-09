@@ -34,6 +34,9 @@ const DELETE_NON_VIDEO = false;
 const CFG_FILE = path.join(DATA_DIR, '115.json');
 const MAX_LOG = 200;
 const MAX_HASHES = 5000;
+const MONTHLY_QUOTA = 5000;   // 磁力离线月度额度（用户账号每月5000次），达到即停止提交
+const MONTHLY_WARN = 0.9;     // 用量达90%时告警
+const MAX_WATCH_TRIES = 2;    // 单部片最多换源2轮（防额度被无限换源耗光）
 const MAX_SEEN = 800;
 const MAX_WATCH = 400;   // 离线降级观察表上限
 
@@ -184,6 +187,20 @@ function load() {
   cfg.retry = cfg.retry || [];
   cfg.watch = cfg.watch || {};    // 离线降级观察表：key = code|集号
   cfg.monitor = Object.assign({ on: false, branches: [1], everyMin: 10, maxPerRun: 5, seeds: 'first', seeded: false, watchOn: true, watchMin: 60, releaseDays: 365 }, cfg.monitor || {});
+  /* 月度额度同步：用 hashes 里本月的时间戳校正计数，避免计数落后而超额。
+   * 取 max(已记录, 实际) —— quotaInc 累加值不会倒退，兼容历史数据。 */
+  cfg.monthlyQuota = cfg.monthlyQuota || {};
+  try {
+    const mk = monthKey();
+    const d = new Date(); const mStart = new Date(d.getFullYear(), d.getMonth(), 1).getTime();
+    let actual = 0;
+    for (const t of Object.values(cfg.hashes)) { if (Number(t) >= mStart) actual++; }
+    const rec = cfg.monthlyQuota[mk];
+    if (!rec || (rec.count || 0) < actual) {
+      cfg.monthlyQuota[mk] = { count: actual, warned: rec ? rec.warned : (actual >= MONTHLY_QUOTA * MONTHLY_WARN), exhausted: actual >= MONTHLY_QUOTA };
+      saveSoon();   // 同步后立即落盘，确保额度基数持久化
+    }
+  } catch (e) {}
 }
 
 function save() {
@@ -1597,6 +1614,36 @@ function pruneHashes() {
   keys.slice(0, keys.length - MAX_HASHES).forEach(function (k) { delete cfg.hashes[k]; });
 }
 
+/* 月度额度：按自然月统计已提交离线的磁力次数（hashes 的时间戳）。
+ * cfg.monthlyQuota = { "2026-12": { count: N, warned: bool } }，独立于 hashes 裁剪。 */
+function monthKey() { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0'); }
+function quotaState() {
+  cfg.monthlyQuota = cfg.monthlyQuota || {};
+  const mk = monthKey();
+  if (!cfg.monthlyQuota[mk]) cfg.monthlyQuota[mk] = { count: 0, warned: false };
+  return cfg.monthlyQuota[mk];
+}
+/* 是否还能提交离线（额度未超额）。超额时返回 false 并提示。 */
+function quotaOK(tag) {
+  const q = quotaState();
+  if (q.count >= MONTHLY_QUOTA) {
+    if (!q.exhausted) { q.exhausted = true; saveSoon(); log('warn', '本月磁力离线额度已用尽（' + q.count + '/' + MONTHLY_QUOTA + '），停止提交，下月自动恢复', ''); }
+    return false;
+  }
+  if (q.count >= MONTHLY_QUOTA * MONTHLY_WARN && !q.warned) {
+    q.warned = true; saveSoon(); log('warn', '本月磁力离线额度已用 ' + q.count + '/' + MONTHLY_QUOTA + '（90%），请注意额度', '');
+    notify('quota_warn', { count: q.count, quota: MONTHLY_QUOTA });
+  }
+  if (tag) log('info', '月度额度 ' + q.count + '/' + MONTHLY_QUOTA + ' · ' + String(tag).slice(0, 30), '');
+  return true;
+}
+/* 成功提交一次离线后调用，累计额度 */
+function quotaInc() {
+  const q = quotaState();
+  q.count++;
+  saveSoon();
+}
+
 /* 上映日期判断（磁力离线规则）：只离线最近 releaseDays 天内上映的影视。
  * 数据来源：详情接口的 release（如「2026-11-20(中国大陆)」）/ years（如「2026」）。
  * 返回 { ok, date, year, unknown }：
@@ -1720,6 +1767,8 @@ async function processItem(code, title) {
 
   let n = 0;
   for (const p of pairs) {
+    // 月度额度保护：额度用尽则停止本轮后续提交（避免超额扣次）
+    if (!quotaOK(title)) break;
     const s = p.seed;
     const mj = await siteApiGated('/prod/api/v1/recordMagnetView?id=' + encodeURIComponent(s.id) + '&grant=');
     const link = mj && mj.data && (mj.data.zlink || mj.data.link);
@@ -1740,6 +1789,7 @@ async function processItem(code, title) {
       throw e;
     }
     if (h) { cfg.hashes[h] = Date.now(); pruneHashes(); }
+    quotaInc();   // 月度额度累计（成功提交一次离线）
     /* 登记降级观察：同集还有其他版本时，若离线失败或长时间不到 100% 自动换源 */
     if (p.grp && p.grp.length > 1) watchAdd(code, title, p.ep, h, s.zname);
     notify('magnet', { title: title, name: s.zname, folder: cfg.folder, link: link });
@@ -1945,14 +1995,25 @@ async function watchTick(manual) {
       if (!hasFail && (Date.now() - (w.submitAt || 0)) < limitMin * 60000) continue;
       try {
         let gaveup = false;
+        // 【额度保护】单部片换源总轮次上限：达到后放弃，不再无限换源耗额度
+        if ((w.tries || 0) >= MAX_WATCH_TRIES) {
+          delete cfg.watch[k];
+          out.givenup++;
+          notify('offline_giveup', { title: w.title, reason: '换源已达上限（' + MAX_WATCH_TRIES + '轮），停止以保护额度' });
+          log('warn', '换源已达 ' + MAX_WATCH_TRIES + ' 轮上限，停止换源（保护月度额度）', w.title);
+          continue;
+        }
         for (let att = 0; att < 3; att++) {
           const c = await nextCandidate(w);
           if (!c) { gaveup = true; break; }
+          // 【额度保护】月度额度用尽则不换源
+          if (!quotaOK(w.title)) { gaveup = true; break; }
           try {
             await addTask(c.full, cfg.pid);
             if (c.hash) { cfg.hashes[c.hash] = Date.now(); pruneHashes(); }
             w.hashes.push(c.hash);
             w.tries = (w.tries || 0) + 1;
+            quotaInc();   // 换源也消耗一次离线额度
             w.submitAt = Date.now();
             out.degraded++;
             notify('offline_degraded', { title: w.title, reason: hasFail ? '离线失败' : '超时未完成', name: c.seed.zname, round: w.tries });
