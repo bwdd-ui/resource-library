@@ -628,7 +628,12 @@ function fmtNotify(list, mode) {
     else if (n.type === 'offline_done') d.push('✅ ' + (title || nm) + (nm && nm !== title ? ' · ' + nm : ''));
     else if (n.type === 'offline_degraded') g.push('⇄ ' + title + ' ' + String(dt.reason || '离线失败/超时') + '，已换备选重试（第 ' + (dt.round || 1) + ' 轮）');
     else if (n.type === 'offline_giveup') v.push('❌ ' + title + '（' + String(dt.reason || '备选已全部尝试') + '）');
-    else if (n.type === 'release_skip') rs.push('🗓 ' + title + '（上映 ' + String(dt.date || '?') + '，' + (dt.ageDays != null ? dt.ageDays + '天前' : '超' + (dt.window || 365) + '天') + '，不离线）');
+    else if (n.type === 'release_skip') {
+      // reason 已含上映日期/超期说明；date 单独作为兜底显示，避免重复
+      const detail = dt.reason ? String(dt.reason).replace(/，已按规则跳过$/, '')
+                               : ('上映 ' + String(dt.date || '未知') + (dt.ageDays != null ? '（' + dt.ageDays + '天前）' : ''));
+      rs.push('🗓 ' + title + '（' + detail + '，不离线）');
+    }
   });
   const parts = [];
   // 磁力链接单独列，不受 brief 截断（用户要的就是磁力链接本身）
