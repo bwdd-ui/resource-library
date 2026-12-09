@@ -938,7 +938,7 @@ function isScraperFriendly(f) {
 /* 国产动画 IP 关键词库：国漫多为中文名、无日文假名、用 SxxExx 而非「第N话」，
  * 旧规则识别不出会被当真人剧按内容年份剔除。这里列常见国漫专名（尽量用独特专名，
  * 避免「三国/西游」这类真人剧也用的通用词导致误判）。命中 → 视为动漫剧集。 */
-const CN_ANIME_IP = /斗罗大陆|绝世唐门|斗破苍穹|完美世界|遮天|凡人修仙传|一人之下|狐妖小红娘|画江湖|秦时明月|天行九歌|熊出没|喜羊羊|猪猪侠|哪吒|大圣归来|大鱼海棠|白蛇缘起|长安三万里|深海|疯狂元素城|灵笼|刺客伍六七|非人哉|罗小黑|十万个冷笑话|尸兄|我叫白小飞|镇魂街|少年歌行|少年白马醉春风|吞噬星空|莽荒纪|雪鹰领主|飞剑问道|武动乾坤|大主宰|元尊|万族之劫|圣墟|光明纪元|超神学院|雄兵连|纳米核心|雏蜂|偃师|少年锦衣卫|猫妖的诱惑|通灵妃|萌妻食神|奶爸的教室|全职高手|魔道祖师|天官赐福|山河令动画|时光代理人|中国奇谭|小妖怪的夏天|三体动画|黑甲|雄狮少年|因子的世界|我们的冬奥|烈阳天道|最强蜗牛|小鲤鱼历险记|虹猫蓝兔|蓝猫淘气|秦时|天宝伏妖录/i;
+const CN_ANIME_IP = /斗罗大陆|绝世唐门|斗破苍穹|完美世界|遮天|凡人修仙传|一人之下|狐妖小红娘|画江湖|秦时明月|天行九歌|熊出没|喜羊羊|猪猪侠|哪吒|大圣归来|大鱼海棠|白蛇缘起|长安三万里|深海|疯狂元素城|灵笼|刺客伍六七|非人哉|罗小黑|十万个冷笑话|尸兄|我叫白小飞|镇魂街|少年歌行|少年白马醉春风|吞噬星空|莽荒纪|雪鹰领主|飞剑问道|武动乾坤|大主宰|元尊|万族之劫|圣墟|光明纪元|超神学院|雄兵连|纳米核心|雏蜂|偃师|少年锦衣卫|猫妖的诱惑|通灵妃|萌妻食神|奶爸的教室|全职高手|魔道祖师|天官赐福|山河令动画|时光代理人|中国奇谭|小妖怪的夏天|三体动画|黑甲|雄狮少年|因子的世界|我们的冬奥|烈阳天道|最强蜗牛|小鲤鱼历险记|虹猫蓝兔|蓝猫淘气|秦时|天宝伏妖录|仙逆|一念永恒|年番|国漫|国产动画|国漫修复|牧神记|沧元图|叶罗丽|精灵梦叶罗丽|巴啦啦小魔仙|开心超人|赛尔号|摩尔庄园|洛克王国/i;
 function isAnimeShare(title, files) {
   const text = String(title || '') + ' ' + (files || []).slice(0, 20).map(function (f) { return String(f.name || ''); }).join(' ');
   if (/动漫|動漫|动画|動畫|アニメ|anime|剧场版|劇場版|劇場アニメ/i.test(text)) return true;
@@ -1226,6 +1226,30 @@ async function saveShare(url, pid) {
     ? Number(url.maxReleaseDays) : 180;
   if (maxReleaseDays > 0) {
     let pass = false, rejectDate = '', rejectReason = '';
+
+    /* 动漫/国漫分支：动漫（含国漫）不看上映日期，按「最近有更新/最近上传」放行。
+     * 分享链接没有站点更新时间，用文件上传时间 ctime 近似：取本分享内最大的 ctime（最新上传的文件），
+     * 在 maxReleaseDays 窗口内 → 放行；无法确定（ctime=0）或超期 → 不转存（严格，不放宽误杀）。 */
+    const animeFiles = (walk.files || []).map(function (f) { return { name: String(f && f.name || '') }; });
+    if (isAnimeShare(walk.title, animeFiles)) {
+      const ctimes = (walk.files || []).map(function (f) { return Number(f && f.ctime) || 0; }).filter(function (t) { return t > 0; });
+      if (ctimes.length) {
+        const latest = Math.max.apply(null, ctimes);
+        // 115 的 ctime 是秒级时间戳，兼容毫秒
+        const tsMs = latest < 1e12 ? latest * 1000 : latest;
+        const ageDays = (Date.now() - tsMs) / 86400000;
+        if (ageDays >= -7 && ageDays <= maxReleaseDays) {
+          pass = true;
+          log('info', '动漫/国漫最近更新放行：《' + String(walk.title || '').slice(0, 40) + '》最新上传 ' + Math.floor(ageDays) + ' 天前（窗口 ' + maxReleaseDays + ' 天）', walk.title);
+        } else {
+          rejectReason = '动漫上传超期（最新文件 ' + Math.floor(ageDays) + ' 天前，超' + maxReleaseDays + '天）';
+        }
+      } else {
+        rejectReason = '动漫无上传时间，无法确认最近更新';
+      }
+    }
+
+    if (!pass && !rejectReason) {
     try {
       // 分享标题常是完整文件名（如「泥面人.2026.2160p...mkv」），先提取纯片名再联网查，提高匹配率
       let filmName = String(walk.title || '');
@@ -1279,6 +1303,7 @@ async function saveShare(url, pid) {
       pass = false;
       rejectReason = '上映日期判定异常（' + e.message + '）';
     }
+    }  // end if (!pass && !rejectReason) —— 非动漫才走 TMDB 上映日期判断
     if (!pass) {
       log('info', '上映日期严格过滤：《' + String(walk.title || '').slice(0, 40) + '》' + (rejectDate || '-') + '（' + rejectReason + '），不转存', walk.title);
       return {
