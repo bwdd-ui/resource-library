@@ -37,6 +37,8 @@ const MAX_HASHES = 5000;
 const MONTHLY_QUOTA = 5000;   // 磁力离线月度额度（用户账号每月5000次），达到即停止提交
 const MONTHLY_WARN = 0.9;     // 用量达90%时告警
 const MAX_WATCH_TRIES = 2;    // 单部片最多换源2轮（防额度被无限换源耗光）
+const FAIL_BLACKLIST_DAYS = 7; // 失败片黑名单有效期（7天内不再提交/换源同片）
+const FAIL_LIMIT = 3;          // 同一片累计失败达N次即拉黑
 const MAX_SEEN = 800;
 const MAX_WATCH = 400;   // 离线降级观察表上限
 
@@ -1556,10 +1558,29 @@ function hashOf(magnet) {
   return m ? m[1].toLowerCase() : '';
 }
 
+/* 清洗种子名作为离线文件夹名(dn)：去掉开头的广告/网址标签块，保留片名+集数+版本。
+ * 例：【高清剧集网发布 www.QQHDTV.com】光阴之外[第01-02集][国语].1080p  →  光阴之外[第01-02集][国语].1080p
+ * 只删开头的标签块与独立网址，不碰片名主体，避免误伤。 */
+function cleanSeedName(name) {
+  let s = String(name || '').trim();
+  // 反复删除开头的【...】/[...]/《...》标签块（多为发布站广告/网址）
+  let prev;
+  do {
+    prev = s;
+    s = s.replace(/^[\s　]*(?:【[^】]*】|\[[^\]]*\]|《[^》]*》)\s*/, '');
+  } while (s !== prev);
+  // 删除残留的独立网址（www.xxx.com / http(s)://xxx）
+  s = s.replace(/\bwww\.[\w.-]+\.[a-z]{2,}\b/gi, ' ')
+       .replace(/https?:\/\/\S+/gi, ' ')
+       .replace(/\s{2,}/g, ' ')
+       .trim();
+  return s || String(name || '').trim();
+}
+
 function withDn(link, name) {
   if (!link) return '';
   if (/[?&]dn=/i.test(link) || !name) return link;
-  return link + (link.indexOf('?') >= 0 ? '&' : '?') + 'dn=' + encodeURIComponent(name);
+  return link + (link.indexOf('?') >= 0 ? '&' : '?') + 'dn=' + encodeURIComponent(cleanSeedName(name));
 }
 
 function codeOf(r) {
@@ -1642,6 +1663,41 @@ function quotaInc() {
   const q = quotaState();
   q.count++;
   saveSoon();
+}
+
+/* 失败片黑名单：同一片（片名|年份|集号指纹）累计失败达 FAIL_LIMIT 次 → 拉黑 FAIL_BLACKLIST_DAYS 天，
+ * 期间不再提交/换源该片，避免反复失败耗离线额度。 */
+function failBL() { cfg.failBlacklist = cfg.failBlacklist || {}; return cfg.failBlacklist; }
+function cleanFailBL() {
+  const bl = failBL(), now = Date.now();
+  for (const k of Object.keys(bl)) { if (now - (bl[k].at || 0) > FAIL_BLACKLIST_DAYS * 86400000) delete bl[k]; }
+}
+function failBLKey(name) {
+  // 片名 + 集号做 key，确保按集拉黑不误伤整片。
+  // stockNorm 会删掉"第N集"，所以必须额外提取集号拼上。
+  let s = String(name || '');
+  let ep = '';
+  const m = /\bS(\d{1,2})\s*E(\d{1,3})\b/i.exec(s) || /第\s*(\d{1,3})\s*集/.exec(s);
+  if (m) ep = '|' + (m[1] !== undefined && m[2] !== undefined ? 'S' + String(+m[1]).padStart(2, '0') + 'E' + String(+m[2]).padStart(2, '0') : 'E' + String(+(m[1] || 0)).padStart(2, '0'));
+  const base = stockNorm(s) || s.slice(0, 60).toLowerCase();
+  return base + ep;
+}
+function recordFail(name) {
+  if (!name) return;
+  const bl = failBL(), k = failBLKey(name), now = Date.now();
+  if (!bl[k]) bl[k] = { n: 0, at: now };
+  bl[k].n++; bl[k].at = now;
+  if (bl[k].n >= FAIL_LIMIT && !bl[k].blocked) {
+    bl[k].blocked = true;
+    log('warn', '失败片拉黑（' + bl[k].n + '次失败，' + FAIL_BLACKLIST_DAYS + '天内不再提交）：' + String(name).slice(0, 40), '');
+    notify('fail_blacklist', { name: String(name).slice(0, 60), count: bl[k].n });
+  }
+  saveSoon();
+}
+function isBlacklisted(name) {
+  const bl = failBL(), k = failBLKey(name);
+  const e = bl[k];
+  return !!(e && e.blocked && (Date.now() - (e.at || 0) <= FAIL_BLACKLIST_DAYS * 86400000));
 }
 
 /* 上映日期判断（磁力离线规则）：只离线最近 releaseDays 天内上映的影视。
@@ -1731,7 +1787,11 @@ async function processItem(code, title) {
   let seeds = dj.data.all_seeds || [];
   // 用户规则：种子先剔 ISO 原盘 + .ts 视频流（不进入离线候选）
   seeds = seeds.filter(function (s) { return !isIsoSeed(s) && !isTsSeed(s); });
-  if (!seeds.length) { log('info', '没有可转存的种子（ISO/ts 已剔除）', title); return 0; }
+  // 失败片黑名单：累计失败多次的片/集，7天内不再提交（省额度）
+  const blBefore = seeds.length;
+  seeds = seeds.filter(function (s) { return !isBlacklisted(s.zname || s.name || ''); });
+  if (blBefore > seeds.length) log('info', '失败片黑名单跳过 ' + (blBefore - seeds.length) + ' 个种子', title);
+  if (!seeds.length) { log('info', '没有可转存的种子（ISO/ts/失败黑名单已剔除）', title); return 0; }
 
   /* 存量去重（对比目录树）：已有的片/集数不重复离线。
    * 用种子名生成指纹（片名|年份|SxxExx / MOVIE），命中目录树指纹库则跳过。
@@ -1935,6 +1995,7 @@ async function nextCandidate(w) {
     if (!h) continue;
     if (cfg.hashes[h]) continue;                    // 之前已转过存（含 115 已存在）
     if ((w.hashes || []).indexOf(h) >= 0) continue; // 本次观察已尝试过
+    if (isBlacklisted(s.zname || s.name || '')) continue;  // 失败片黑名单：跳过
     return { seed: s, full: withDn(link, s.zname || w.title), hash: h };
   }
   return null;
@@ -1954,7 +2015,25 @@ async function watchTick(manual) {
     const byHash = {};
     try {
       const j = await taskLists();
-      ((j && j.tasks) || []).forEach(function (t) { if (t && t.info_hash) byHash[String(t.info_hash).toLowerCase()] = t; });
+      const allTasks = (j && j.tasks) || [];
+      allTasks.forEach(function (t) { if (t && t.info_hash) byHash[String(t.info_hash).toLowerCase()] = t; });
+      /* 失败片黑名单：扫描全部失败任务，记录片名（去广告前缀）累计失败次数。
+       * 115 task_lists 只含未完成+失败，失败任务会持续出现直到手动删除，故每轮累加会重复记同一片——
+       * 用 hash 级去重（cfg.failSeenHash）确保每个失败 hash 只记一次，避免虚高。 */
+      try {
+        cleanFailBL();
+        cfg.failSeenHash = cfg.failSeenHash || {};
+        allTasks.forEach(function (t) {
+          if (!t || t.status !== -1 || !t.info_hash) return;
+          const h = String(t.info_hash).toLowerCase();
+          if (cfg.failSeenHash[h]) return;              // 该失败 hash 已记过
+          cfg.failSeenHash[h] = Date.now();
+          recordFail(cleanSeedName(t.name || ''));
+        });
+        // failSeenHash 限长，防无限增长
+        const fkeys = Object.keys(cfg.failSeenHash);
+        if (fkeys.length > 3000) fkeys.slice(0, fkeys.length - 3000).forEach(function (k) { delete cfg.failSeenHash[k]; });
+      } catch (e) { log('warn', '失败黑名单扫描异常：' + e.message, ''); }
     } catch (e) { out.errs.push('离线列表：' + e.message); return out; }
 
     const watchMin = Math.max(15, Number(cfg.monitor.watchMin) || 60);
@@ -1976,6 +2055,18 @@ async function watchTick(manual) {
           vanished = true;
         }
       });
+      /* 【补充】hash 完成消失但从没被"看到"（服务重启/完成太快跨过轮询）→ seen 缺失导致漏判完成。
+       * 115 规则：完成的任务会从列表消失。若提交超过10分钟的 hash 全部不在列表，
+       * 且没有任何一个 hash 处于失败状态 → 视为已完成，避免反复换源/误放弃。 */
+      if (!anyDone && !vanished && (w.hashes || []).length) {
+        const submittedAgo = Date.now() - (w.submitAt || 0) > 10 * 60000;
+        const anyFailed = (w.hashes || []).some(function (h) { return byHash[h] && taskFailed(byHash[h]); });
+        const noneInList = (w.hashes || []).every(function (h) { return !byHash[h]; });
+        if (submittedAgo && noneInList && !anyFailed) {
+          vanished = true;
+          log('info', '所有备选均已从离线列表移出且无失败，按完成处理', w.title);
+        }
+      }
       if (anyDone || vanished) {
         let doneName = '';
         (w.hashes || []).some(function (h) {
