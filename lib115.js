@@ -157,6 +157,21 @@ function normalizeRoman(s) {
  * 否则「野兽之心[中文字幕+特效字幕].Heart.of.the.Beast.2026」会生成超长片名匹配不上存量的「野兽之心」。 */
 function stockNorm(title) {
   let b = String(title || '').split('/').pop().trim();
+  /* 方括号处理：目录树片名都是干净的（无方括号）。分享标题里的方括号可能是广告标签（[豆瓣6.8分]）
+   * 也可能是真片名（[蜘蛛侠·崭新之日].Spider-Man...）。若去掉方括号后整串没有中文片名，
+   * 而方括号内有中文（且不含 www/字幕组等广告特征），则把方括号内容保留作为片名主体。 */
+  const brackets = b.match(/[\[【《][^\]】》]*[\]】》]/g) || [];
+  const stripped = b.replace(/[\[【《][^\]】》]*[\]】》]/g, ' ');
+  const hasChineseOutside = /[\u4e00-\u9fa5]{2,}/.test(stripped);
+  if (!hasChineseOutside && brackets.length) {
+    for (const br of brackets) {
+      const inner = br.replace(/^[\[【《]|[\]】》]$/g, '');
+      if (/[\u4e00-\u9fa5]{2,}/.test(inner) && !/www|http|豆瓣|字幕|\.com|小组|制作|发布|访问|高清|影视/i.test(inner)) {
+        b = inner + ' ' + stripped;   // 保留真片名（放最前），其余照常清洗
+        break;
+      }
+    }
+  }
   b = b.replace(/\[[^\]]*\]/g, ' ').replace(/【[^】]*】/g, ' ').replace(/《[^》]*》/g, ' ')
        .replace(/\([^)]*\)/g, ' ').replace(/（[^）]*）/g, ' ').replace(/\{[^\}]*\}/g, ' ');
   b = b.replace(/\b(19[6-9]\d|20[0-4]\d)\b/g, ' ');
