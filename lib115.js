@@ -1358,11 +1358,29 @@ async function saveShare(url, pid) {
     try {
       // 分享标题常是完整文件名（如「泥面人.2026.2160p...mkv」），先提取纯片名再联网查，提高匹配率
       let filmName = String(walk.title || '');
-      // 先剥掉开头的方括号/书名号标签（如「[豆瓣6.8分]」「【独家】」），再取中文片名
-      filmName = filmName.replace(/^[\s　]*(?:\[[^\]]*\]|【[^】]*】|《[^》]*》)\s*/, '');
-      const zh = filmName.match(/[\u4e00-\u9fa5]{2,}/);   // 中文片名可能在任意位置（剥标签后）
-      if (zh) filmName = zh[0];
-      else filmName = filmName.replace(/\.(19|20)\d{2}.*$/i, '').replace(/\.[a-z0-9]{2,4}$/i, ''); // 英文：去年份及之后
+      /* 方括号处理：目录树片名都是干净的。分享标题里的方括号可能是真片名（[重案六组.4.全36集].The...）
+       * 也可能是广告标签（[豆瓣6.8分]灵气逼人）。若整个标题去掉方括号后没有中文片名，
+       * 而方括号内有中文（且不像广告），就用方括号里的中文片名，否则才剥掉。 */
+      const brackets = filmName.match(/[\[【《][^\]】》]*[\]】》]/g) || [];
+      const outside = filmName.replace(/[\[【《][^\]】》]*[\]】》]/g, ' ');
+      let picked = '';
+      if (!/[\u4e00-\u9fa5]{2,}/.test(outside)) {
+        for (const br of brackets) {
+          const inner = br.replace(/^[\[【《]|[\]】》]$/g, '');
+          if (/[\u4e00-\u9fa5]{2,}/.test(inner) && !/www|http|豆瓣|字幕|\.com|小组|制作|发布|访问|高清|影视|评分/i.test(inner)) {
+            picked = inner.replace(/[.．\s].*$/, '');   // 「重案六组.4.全36集」→「重案六组」
+            break;
+          }
+        }
+      }
+      if (picked) {
+        filmName = picked;
+      } else {
+        filmName = outside.replace(/^[\s　._]+/, '');
+        const zh = filmName.match(/[\u4e00-\u9fa5]{2,}/);
+        if (zh) filmName = zh[0];
+        else filmName = filmName.replace(/^[\s._]+/, '').replace(/\.(19|20)\d{2}.*$/i, '').replace(/\.[a-z0-9]{2,4}$/i, ''); // 英文：去年份及之后
+      }
       const rel = await LYK.tmdbRecentOk(filmName, maxReleaseDays);
 
       // 【严格】放行依据（不依赖 rel.ok 缓存结论，现场重算/现场判定）：
@@ -1392,9 +1410,10 @@ async function saveShare(url, pid) {
         rejectReason = '无法确认上映日期（' + (rel && rel.reason ? rel.reason : '无结果') + '）';
       }
 
-      // 标题年份兜底（仅拦截，不放行）：标题年份明显早于窗口起点 → 老片，拦截。
-      // 连载中动漫豁免：首播年份老但仍在更新（如"一拳超人 2015"第3季2025），不能被年份兜底误杀。
-      if (pass && !isOngoingAnime) {
+      /* 标题年份兜底（仅拦截，不放行）：标题年份明显早于窗口起点 → 老片，拦截。
+       * 触发时机：① TMDB 说符合（防误匹配老片）② TMDB 查不到/无法确认（本地年份作可靠证据）。
+       * 连载中动漫豁免：首播年份老但仍在更新（如"一拳超人 2015"第3季2025），不能被年份兜底误杀。 */
+      if (!isOngoingAnime && (pass || /无法确认/.test(rejectReason))) {
         const titleYears = (String(walk.title || '').match(/\b(19[6-9]\d|20[0-2]\d)\b/g) || []).map(Number);
         const titleYear = titleYears.length ? Math.max.apply(null, titleYears) : 0;
         const cutoffYear = new Date(Date.now() - maxReleaseDays * 86400000).getFullYear();
