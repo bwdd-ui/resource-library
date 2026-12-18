@@ -31,8 +31,10 @@ const DATA_DIR = process.env.SYNC_DIR || path.join(__dirname, 'server-data');
 /* 落盘后删除非 mkv/mp4 文件：用户要求暂时关闭（种子阶段 ISO/ts/存量去重仍生效）。
  * 要恢复删除时改为 true 并重启即可。 */
 const DELETE_NON_VIDEO = false;
-/* 落盘后自动改名总开关（用户要求 2026-12-19：转存资源时不要修改原始文件名）。
- * 关闭后：转存阶段不改名、待归档清理阶段也不改名，保留 115 分享里的原始名字。 */
+/* 自动改名开关（2026-12-19 用户要求，按目录分流）：
+ *  - 资源库转存（115 分享链接转存）：按规则提取片名/年份/集数改名  → RENAME_ON_SHARE=true
+ *  - 待归档（磁力离线）：不改名，保留原始文件名                     → RENAME_ON_ARCHIVE=false */
+const RENAME_ON_SHARE = true;
 const RENAME_ON_ARCHIVE = false;
 const CFG_FILE = path.join(DATA_DIR, '115.json');
 const MAX_LOG = 200;
@@ -232,7 +234,9 @@ function load() {
   try { cfg = JSON.parse(fs.readFileSync(CFG_FILE, 'utf8')); } catch (e) { cfg = null; }
   if (!cfg) cfg = {};
   cfg.cookie = cfg.cookie || '';
-  cfg.pid = String(cfg.pid || '0');                // 目录 ID 是 19 位大数，必须保持字符串（Number 会精度丢失）
+  cfg.pid = String(cfg.pid || '0');                // 磁力离线目标目录（待归档）
+  cfg.sharePid = String(cfg.sharePid || '');       // 115 分享链接转存目标目录（用户要求 2026-12-19 与离线分开）
+  cfg.shareFolder = String(cfg.shareFolder || ''); // 分享转存目录名（仅用于展示）                // 目录 ID 是 19 位大数，必须保持字符串（Number 会精度丢失）
   cfg.folder = cfg.folder || '';
   cfg.token = cfg.token || '';
   cfg.user = cfg.user || null;
@@ -441,7 +445,7 @@ async function loginSite(key, code) {
 function aiGatewayCfg() {
   return {
     url: process.env.AI_GATEWAY_URL || 'http://127.0.0.1:7863/v1/chat/completions',
-    key: process.env.AI_GATEWAY_KEY || 'zs245827437',
+    key: process.env.AI_GATEWAY_KEY || '',
     model: process.env.AI_VISION_MODEL || 'cn:deepseek-v4.1-flash'
   };
 }
@@ -1287,9 +1291,10 @@ async function saveShare(url, pid) {
     if (!links.length) throw new Error('没有识别到 115 分享链接');
     lk = links[0];
   }
-  const target = String(pid || cfg.pid || 0);
+  const target = String((url && typeof url === 'object' && url.pid) || cfg.sharePid || cfg.pid || 0);
   // 自动改名：转存前记录目标目录已有文件名（baseline），转存后对比找新增文件
-  const autoRename = !!(url && typeof url === 'object' && url.autoRename === true && RENAME_ON_ARCHIVE);
+  const _isShareTarget = String(target) === String(cfg.sharePid || '') && !isArchiveTarget(target);
+  const autoRename = !!(url && typeof url === 'object' && url.autoRename === true && (_isShareTarget ? RENAME_ON_SHARE : RENAME_ON_ARCHIVE));
   let baselineNames = {};
   if (autoRename) {
     try { (await listTargetFiles(target)).forEach(function (f) { baselineNames[f.name] = 1; }); } catch (e) {}
@@ -2044,54 +2049,63 @@ async function cleanupArchive(manual) {
   if (!cfg.cookie) return { skipped: 'no_cookie' };
   cfg.cleanup = cfg.cleanup || {};
   cfg.cleanup.doneFids = cfg.cleanup.doneFids || {};
+  /* 按目录分流（用户要求 2026-12-19）：
+   *  - 资源库转存（sharePid）：按规则提取片名/年份/集数改名（不删文件）→ RENAME_ON_SHARE=true
+   *  - 待归档（pid）：不改名、不删非视频（磁力离线目录原样保留）
+   * 两边都没动作时直接跳过，省 115 接口调用、降低风控风险。 */
+  const targets = [];
+  if (cfg.sharePid && RENAME_ON_SHARE && String(cfg.sharePid) !== String(cfg.pid)) targets.push({ pid: cfg.sharePid, rename: true, del: false, label: '资源库转存' });
+  if (cfg.pid && (DELETE_NON_VIDEO || RENAME_ON_ARCHIVE)) targets.push({ pid: cfg.pid, rename: RENAME_ON_ARCHIVE, del: DELETE_NON_VIDEO, label: '待归档' });
   const out = { scanned: 0, deleted: 0, renamed: 0, errs: [] };
+  if (!targets.length) return { skipped: 'disabled' };
   try {
-    // 递归扫描待归档目录及其所有子文件夹（磁力离线把种子所有文件都放进子文件夹）
-    const files = await collectFilesRecursive(cfg.pid, 0, []);
-    out.scanned = files.length;
-    // 1) 落盘后删除非 mkv/mp4 —— 用户要求暂时不生效（保留文件，仅关闭删除动作）。
-    //    将来要恢复：把 DELETE_NON_VIDEO 改为 true 即可。种子阶段的 ISO/ts/存量去重仍正常拦截。
-    if (DELETE_NON_VIDEO) {
-      const delFids = [];
-      for (const f of files) {
-        if (!/\.(mkv|mp4)$/i.test(String(f.n || ''))) delFids.push(f.fid);
+    for (const t of targets) {
+      const files = await collectFilesRecursive(t.pid, 0, []);
+      out.scanned += files.length;
+      if (t.del) {
+        const delFids = [];
+        for (const f of files) {
+          if (!/\.(mkv|mp4)$/i.test(String(f.n || ''))) delFids.push(f.fid);
+        }
+        if (delFids.length) {
+          const dr = await deleteFiles(delFids);
+          out.deleted += dr.ok;
+          if (dr.failed) out.errs.push('删除失败 ' + dr.failed + ' 个');
+          log('info', t.label + '清理：递归删除非 mkv/mp4 文件 ' + dr.ok + ' 个', '');
+          delFids.forEach(function (fid) { cfg.cleanup.doneFids[fid] = Date.now(); });
+        }
       }
-      if (delFids.length) {
-        const dr = await deleteFiles(delFids);
-        out.deleted = dr.ok;
-        if (dr.failed) out.errs.push('删除失败 ' + dr.failed + ' 个');
-        log('info', '待归档清理：递归删除非 mkv/mp4 文件 ' + dr.ok + ' 个（图片/音频/字幕/文档/其他视频格式）', '');
-        delFids.forEach(function (fid) { cfg.cleanup.doneFids[fid] = Date.now(); });
+      if (t.rename) {
+        const videos = files.filter(function (f) {
+          return /\.(mkv|mp4)$/i.test(String(f.n || '')) && !cfg.cleanup.doneFids[f.fid];
+        });
+        if (videos.length) {
+          const ops = LRENAME.normalizeWithDedup(videos);
+          if (ops.length) {
+            const rr = await LRENAME.batchRename(ops, cfg.cookie);
+            out.renamed += rr.ok;
+            if (rr.failed) out.errs.push('改名失败 ' + rr.failed + ' 个');
+            log('info', t.label + '清理：自动改名 ' + rr.ok + ' 个（提取片名/年份/集数）', '');
+          }
+          videos.forEach(function (f) { cfg.cleanup.doneFids[f.fid] = Date.now(); });
+        }
       }
     }
-    // 2) mkv/mp4 视频 → 自动提取关键信息重命名（只处理本次新出现的、且尚未改过的）
-    const videos = files.filter(function (f) {
-      return /\.(mkv|mp4)$/i.test(String(f.n || '')) && !cfg.cleanup.doneFids[f.fid];
-    });
-    if (videos.length && RENAME_ON_ARCHIVE) {
-      const ops = LRENAME.normalizeWithDedup(videos);
-      if (ops.length) {
-        const rr = await LRENAME.batchRename(ops, cfg.cookie);
-        out.renamed = rr.ok;
-        if (rr.failed) out.errs.push('改名失败 ' + rr.failed + ' 个');
-        log('info', '待归档清理：自动改名 ' + rr.ok + ' 个（提取片名/年份/集数）', '');
-      }
-      videos.forEach(function (f) { cfg.cleanup.doneFids[f.fid] = Date.now(); });
-      // 只保留最近 5000 条记录，防无限增长
-      const keys = Object.keys(cfg.cleanup.doneFids);
-      if (keys.length > 5000) {
-        keys.sort(function (a, b) { return cfg.cleanup.doneFids[a] - cfg.cleanup.doneFids[b]; });
-        keys.slice(0, keys.length - 5000).forEach(function (k) { delete cfg.cleanup.doneFids[k]; });
-      }
+    // 只保留最近 5000 条记录，防无限增长
+    const keys = Object.keys(cfg.cleanup.doneFids);
+    if (keys.length > 5000) {
+      keys.sort(function (a, b) { return cfg.cleanup.doneFids[a] - cfg.cleanup.doneFids[b]; });
+      keys.slice(0, keys.length - 5000).forEach(function (k) { delete cfg.cleanup.doneFids[k]; });
     }
     cfg.cleanup.lastRun = Date.now();
     save();
   } catch (e) {
     out.errs.push(e.message);
-    log('warn', '待归档清理异常：' + e.message, '');
+    log('warn', '转存/待归档清理异常：' + e.message, '');
   }
   return out;
 }
+
 
 /* ---------------- 离线降级观察（watch） ----------------
  * 提交离线后登记观察，定时查 115 离线任务列表：
@@ -2500,6 +2514,21 @@ function setMonitor(patch) {
   return { monitor: Object.assign({}, cfg.monitor) };
 }
 
+/* 待归档(磁力离线目录)判定：该目录下的文件一律不改名（用户要求 2026-12-19，硬规则）。
+ * 无论配置如何变化（比如 sharePid 被误设成与 pid 相同），只要目标目录是待归档就拒绝改名。 */
+function isArchiveTarget(pid) {
+  return !!(cfg && cfg.pid && String(pid) === String(cfg.pid));
+}
+
+function setShareFolder(pid, folder) {
+  const s = String(pid == null ? '0' : pid).trim();
+  cfg.sharePid = /^\d+$/.test(s) ? s : '0';
+  cfg.shareFolder = String(folder || '').slice(0, 120);
+  save();
+  log('info', '分享链接转存目录已设为「' + (cfg.shareFolder || '根目录') + '」');
+  return { sharePid: cfg.sharePid, shareFolder: cfg.shareFolder };
+}
+
 function setFolder(pid, folder) {
   const s = String(pid == null ? '0' : pid).trim();
   cfg.pid = /^\d+$/.test(s) ? s : '0';             // 保持字符串，避免大数精度丢失
@@ -2586,6 +2615,9 @@ function status() {
     on: !!cfg.cookie,
     user: cfg.user,
     pid: cfg.pid,
+    sharePid: cfg.sharePid,
+    shareFolder: cfg.shareFolder,
+    renamePolicy: { share: RENAME_ON_SHARE, archive: RENAME_ON_ARCHIVE, archivePid: cfg.pid, sharePid: cfg.sharePid },
     folder: cfg.folder,
     monitor: Object.assign({}, cfg.monitor),
     lastRun: cfg.lastRun || 0,
@@ -2605,8 +2637,14 @@ function arm() {
 function start() {
   load();
   arm();
+  /* 启动时打印改名策略（持久化规则核对点，重启后看日志即可确认） */
+  try {
+    log('info', '改名策略：资源库转存(' + (cfg.shareFolder || cfg.sharePid || '-') + ')='
+      + (RENAME_ON_SHARE ? '改名' : '不改名') + ' · 待归档(' + (cfg.folder || cfg.pid || '-') + ')='
+      + (RENAME_ON_ARCHIVE ? '改名' : '不改名（硬规则）') + ' · 同目录防护=' + (String(cfg.sharePid) === String(cfg.pid) ? '已触发(同目录,不扫)' : 'ok'), '');
+  } catch (e) {}
   setInterval(function () { watchTick(false).catch(function () {}); }, 5 * 60000);   // 每 5 分钟查一次离线降级
-  setInterval(function () { cleanupArchive(false).catch(function () {}); }, 5 * 60000); // 每 5 分钟清理待归档（删非视频+改名）
+  setInterval(function () { cleanupArchive(false).catch(function () {}); }, 5 * 60000); // 每 5 分钟清理：资源库转存改名（待归档不动）
   setTimeout(function () { tick(false).catch(function () {}); }, 25000);             // 启动半分钟后先跑一轮监控
   setTimeout(function () { watchTick(false).catch(function () {}); }, 40000);        // 启动 40 秒后先查一轮降级
   setTimeout(function () { cleanupArchive(false).catch(function () {}); }, 50000);   // 启动 50 秒后先清理一轮待归档
@@ -2616,7 +2654,7 @@ function start() {
 
 module.exports = {
   start: start, load: load, save: save, token: token,
-  setConfig: setConfig, setMonitor: setMonitor, setFolder: setFolder,
+  setConfig: setConfig, setMonitor: setMonitor, setFolder: setFolder, setShareFolder: setShareFolder,
   qrLoginToken: qrLoginToken, qrLoginStatus: qrLoginStatus, qrLoginConfirm: qrLoginConfirm,
   setSiteToken: setSiteToken, unbind: unbind, status: status,
   tick: tick, watchTick: watchTick, watchRegister: watchRegister, dirList: dirList, addTask: addTask,
@@ -2630,5 +2668,6 @@ module.exports = {
   setNotify: setNotify,
   autoLogin: autoLogin, aiAnswerCaptcha: aiAnswerCaptcha,
   processItem: processItem,
-  stockFingerprint: stockFingerprint, stockNorm: stockNorm, filmNorm: filmNorm
+  stockFingerprint: stockFingerprint, stockNorm: stockNorm, filmNorm: filmNorm,
+  isArchiveTarget: isArchiveTarget
 };

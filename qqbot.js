@@ -23,6 +23,7 @@ const LYK = require('./libyingku');   // 影库求片：群友@机器人+剧名 
 
 const DATA_DIR = process.env.SYNC_DIR || path.join(__dirname, 'server-data');
 const CFG_FILE = path.join(DATA_DIR, 'qqbot.json');
+const DONE_FILE = path.join(DATA_DIR, 'qqbot-done.json');   // 已转存分享码（持续累加，不设上限）
 /* 硬禁用标志：DISABLE_FILE 存在即官方机器人永不连接（独立于 qqbot.json 的 on 开关），
  * 即使有人误把 on 改回 true 也不会再刷屏。要恢复则删除该文件。 */
 const DISABLE_FILE = path.join(DATA_DIR, 'qqbot.disabled');
@@ -58,6 +59,11 @@ function load() {
   cfg.on = cfg.on === true;
   cfg.groups = Array.isArray(cfg.groups) ? cfg.groups.slice(0, 50) : [];
   cfg.done = cfg.done || {};
+  /* 本地 done 表（无上限，持续累加）：合并磁盘记录，兼容旧 qqbot.json 里的 done */
+  try {
+    const _d = JSON.parse(fs.readFileSync(DONE_FILE, 'utf8'));
+    if (_d && typeof _d === 'object') cfg.done = Object.assign({}, _d, cfg.done);
+  } catch (e) {}
   cfg.log = cfg.log || [];
   cfg.activeGroups = cfg.activeGroups || {};   // 记住发过消息的群 openid（主动汇报目标）
   cfg.pushGroup = String(cfg.pushGroup || ''); // 主动汇报固定目标群 openid（部署者配置）
@@ -83,8 +89,19 @@ function save() {
   /* 原子写：写一半被 kill 不会留下截断的 JSON（截断会导致 load 失败、appId/secret 静默清空） */
   try {
     const tmp = CFG_FILE + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(cfg));
+    const out = Object.assign({}, cfg);
+    delete out.done;   // done 单独存 qqbot-done.json（无上限，不把主配置撑大）
+    fs.writeFileSync(tmp, JSON.stringify(out));
     fs.renameSync(tmp, CFG_FILE);
+  } catch (e) { /* 忽略 */ }
+  saveDoneFile();
+}
+/* done 表单独落盘（持续累加，无上限）：与主配置分开，避免主配置越写越大 */
+function saveDoneFile() {
+  try {
+    const tmp = DONE_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(cfg.done || {}));
+    fs.renameSync(tmp, DONE_FILE);
   } catch (e) { /* 忽略 */ }
 }
 
@@ -230,10 +247,9 @@ function pruneRecent() {
 }
 
 function pruneDone() {
-  const keys = Object.keys(cfg.done);
-  if (keys.length <= MAX_DONE) return;
-  keys.sort(function (a, b) { return cfg.done[a] - cfg.done[b]; });
-  keys.slice(0, keys.length - MAX_DONE).forEach(function (k) { delete cfg.done[k]; });
+  /* 2026-12-19 用户要求：done 去重表持续累加，不设上限（老分享不再重复处理）。
+   * 每次变更立即写 qqbot-done.json，防止进程被杀丢记录。 */
+  saveDoneFile();
 }
 
 /* 编号键帽 1️⃣~9️⃣，超 10 用 🔟/▪️ */
@@ -1317,7 +1333,7 @@ async function onMessage(type, d) {
       }
       return;
     }
-    await mirrorToPushGroup('发送 115 分享链接（可带密码），我会自动转存到「待归档」文件夹；或 @我 + 剧名求片。');
+    await mirrorToPushGroup('发送 115 分享链接（可带密码），我会自动转存到「' + shareFolderName() + '」文件夹；或 @我 + 剧名求片。');
     return;
   }
 
@@ -1480,7 +1496,7 @@ async function onMessage(type, d) {
     }
     if (okList.length) {
       /* 成功置顶+跳过折叠：成功项完整展示，跳过的压成一行分类汇总，避免刷屏淹没入库结果 */
-      let msg = '✅ 已转存 ' + okList.length + ' 个分享 → 「待归档」\n\n' + okList.join('\n\n');
+      let msg = '✅ 已转存 ' + okList.length + ' 个分享 → 「' + shareFolderName() + '」\n\n' + okList.join('\n\n');
       if (skipList.length) {
         // 紧凑多行列表：每剧一行「• 剧名 — 原因」，不用 ⏭️（会被 markdown 渲染成小图标挤成一坨）
         const skipLines = compressSkips(skipList).split('\n\n').map(function (blk) {
@@ -1531,6 +1547,14 @@ async function onMessage(type, d) {
 }
 
 /* ---------------- 配置与状态 ---------------- */
+
+/* 分享转存的目标目录名（与磁力离线的「待归档」分开，用户要求 2026-12-19） */
+function shareFolderName() {
+  try {
+    const st = L115.status() || {};
+    return String(st.shareFolder || '资源库转存');
+  } catch (e) { return '资源库转存'; }
+}
 
 function mask(s) { s = String(s || ''); return s.length <= 6 ? s.replace(/.(?=.{2})/g, '*') : s.slice(0, 4) + '****' + s.slice(-4); }
 

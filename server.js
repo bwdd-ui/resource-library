@@ -244,6 +244,10 @@ async function handle115(req, res, url) {
   if (p === '/api/115/folder' && req.method === 'POST') {
     let body;
     try { body = await readBody(req); } catch (e) { return sendJson(res, 400, { error: e.message }); }
+    /* share:true → 设置分享链接转存目录；否则设置磁力离线目录 */
+    if (body && body.share === true) {
+      return sendJson(res, 200, { ok: true, saved: L115.setShareFolder(body.sharePid || body.pid, body.folder) });
+    }
     return sendJson(res, 200, { ok: true, saved: L115.setFolder(body.pid, body.folder) });
   }
   if (p === '/api/115/monitor' && req.method === 'POST') {
