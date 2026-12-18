@@ -1010,7 +1010,7 @@ async function shareSnap(sc, rc, cid) {
   };
 }
 
-/* 递归列出分享里的全部文件（目录 ≤600、文件 ≤3000 防失控） */
+/* 递归列出分享里的全部文件（目录 ≤600、文件 ≤800 防失控） */
 function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
 async function shareWalk(sc, rc) {
@@ -1025,7 +1025,7 @@ async function shareWalk(sc, rc) {
     const r = await shareSnap(sc, rc, cur.cid);
     if (!title && r.title) title = r.title;
     r.files.forEach(function (f) { out.push({ name: cur.path ? cur.path + '/' + f.name : f.name, id: f.id, size: f.size, ctime: f.ctime }); });
-    if (out.length > 3000) throw new Error('分享文件太多（超过 3000 个），请手动转存');
+    if (out.length > 800) throw new Error('分享文件太多（超过 800 个），请手动转存');
     r.dirs.forEach(function (d) { queue.push({ cid: d.id, path: cur.path ? cur.path + '/' + d.name : d.name }); });
   }
   return { title: title, files: out };
