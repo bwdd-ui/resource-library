@@ -1020,12 +1020,13 @@ async function shareWalk(sc, rc) {
   while (queue.length) {
     const cur = queue.shift();
     visited++;
-    if (visited > 600) throw new Error('分享目录太多，超出处理上限，请手动转存');
     if (visited > 1) await sleep(400);   /* 节流：目录间隔 400ms，降低 115 风控触发概率 */
     const r = await shareSnap(sc, rc, cur.cid);
     if (!title && r.title) title = r.title;
     r.files.forEach(function (f) { out.push({ name: cur.path ? cur.path + '/' + f.name : f.name, id: f.id, size: f.size, ctime: f.ctime }); });
+    /* 用户要求：优先判断「超过 800 个文件」规则 —— 文件数先于目录数上限报错 */
     if (out.length > 800) throw new Error('分享文件太多（超过 800 个），请手动转存');
+    if (visited > 600) throw new Error('分享目录太多，超出处理上限，请手动转存');
     r.dirs.forEach(function (d) { queue.push({ cid: d.id, path: cur.path ? cur.path + '/' + d.name : d.name }); });
   }
   return { title: title, files: out };
