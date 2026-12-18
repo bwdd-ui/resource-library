@@ -31,6 +31,9 @@ const DATA_DIR = process.env.SYNC_DIR || path.join(__dirname, 'server-data');
 /* 落盘后删除非 mkv/mp4 文件：用户要求暂时关闭（种子阶段 ISO/ts/存量去重仍生效）。
  * 要恢复删除时改为 true 并重启即可。 */
 const DELETE_NON_VIDEO = false;
+/* 落盘后自动改名总开关（用户要求 2026-12-19：转存资源时不要修改原始文件名）。
+ * 关闭后：转存阶段不改名、待归档清理阶段也不改名，保留 115 分享里的原始名字。 */
+const RENAME_ON_ARCHIVE = false;
 const CFG_FILE = path.join(DATA_DIR, '115.json');
 const MAX_LOG = 200;
 const MAX_HASHES = 5000;
@@ -1286,7 +1289,7 @@ async function saveShare(url, pid) {
   }
   const target = String(pid || cfg.pid || 0);
   // 自动改名：转存前记录目标目录已有文件名（baseline），转存后对比找新增文件
-  const autoRename = url && typeof url === 'object' && url.autoRename === true;
+  const autoRename = !!(url && typeof url === 'object' && url.autoRename === true && RENAME_ON_ARCHIVE);
   let baselineNames = {};
   if (autoRename) {
     try { (await listTargetFiles(target)).forEach(function (f) { baselineNames[f.name] = 1; }); } catch (e) {}
@@ -2065,7 +2068,7 @@ async function cleanupArchive(manual) {
     const videos = files.filter(function (f) {
       return /\.(mkv|mp4)$/i.test(String(f.n || '')) && !cfg.cleanup.doneFids[f.fid];
     });
-    if (videos.length) {
+    if (videos.length && RENAME_ON_ARCHIVE) {
       const ops = LRENAME.normalizeWithDedup(videos);
       if (ops.length) {
         const rr = await LRENAME.batchRename(ops, cfg.cookie);
