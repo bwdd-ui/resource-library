@@ -191,13 +191,13 @@ function stockFingerprint(name) {
   const year = ym[1];
   let se = 'MOVIE';
   const m = base.match(/\bS(\d{1,2})\s*E(\d{1,3})\b/i);
-  if (m) se = 'S' + String(parseInt(m[1], 10)).padStart(2, '0') + 'E' + String(parseInt(m[2], 10)).padStart(2, '0');   // 与目录树指纹库一致（E2位）
+  if (m) se = 'S' + String(parseInt(m[1], 10)).padStart(2, '0') + 'E' + String(parseInt(m[2], 10)).padStart(3, '0');   // 目录树指纹库用 E3位（S01E001）
   else {
     const m2 = base.match(/第\s*(\d{1,3})\s*集/);
-    if (m2) se = 'E' + String(parseInt(m2[1], 10)).padStart(2, '0');   // E2位，与目录树一致
+    if (m2) se = 'E' + String(parseInt(m2[1], 10)).padStart(3, '0');   // E3位，与目录树一致
   }
-  // 用与目录树一致的 norm 清洗片名（删除标签内容/年份/分辨率后取主体）
-  let title = stockNorm(base);
+  // 用与目录树一致的 norm 清洗片名：先截到年份之前（年份后的分辨率/编码/字幕组等不是片名），再清洗主体
+  let title = stockNorm(base.slice(0, ym.index));
   title = normalizeRoman(title);   // 罗马数字归一化：ⅱ→ii
   if (!title) return null;
   return title + '|' + year + '|' + se;
@@ -429,14 +429,85 @@ async function loginSite(key, code) {
 }
 
 /* OCR 自动登录：拉码 → libeq 识别算式 → 登录；最多 4 次 */
+/* AI 视觉兜底：OCR 识别不出时，把验证码图丢给视觉模型算答案
+ * 网关/密钥/模型可用环境变量覆盖：
+ *   AI_GATEWAY_URL（默认本机 DSH 网关）
+ *   AI_GATEWAY_KEY
+ *   AI_VISION_MODEL
+ * 返回 null 表示不可用或失败，不影响主流程。 */
+function aiGatewayCfg() {
+  return {
+    url: process.env.AI_GATEWAY_URL || '',
+    key: process.env.AI_GATEWAY_KEY || '',
+    model: process.env.AI_VISION_MODEL || 'cn:deepseek-v4.1-flash'
+  };
+}
+
+function capToBuffer(img) {
+  if (Buffer.isBuffer(img)) return img;
+  const s = String(img || '');
+  if (s.startsWith('data:')) return Buffer.from(s.split(',')[1] || '', 'base64');
+  // 站点返回的是裸 JPEG 二进制串
+  return Buffer.from(s, 'latin1');
+}
+
+async function aiAnswerCaptcha(img) {
+  try {
+    const cfg = aiGatewayCfg();
+    if (!cfg.url || !cfg.key) return null;
+    const b64 = capToBuffer(img).toString('base64');
+    if (!b64 || b64.length < 100) return null;
+    const body = JSON.stringify({
+      model: cfg.model,
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'text', text: '这是验证码图片，形如 a+b= 的算式。只回答计算结果的数字，不要任何其他字符。' },
+          { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,' + b64 } }
+        ]
+      }],
+      max_tokens: 16,
+      temperature: 0
+    });
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 25000) : null;
+    const r = await fetch(cfg.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + cfg.key },
+      body,
+      signal: ctrl ? ctrl.signal : undefined
+    });
+    if (timer) clearTimeout(timer);
+    if (!r.ok) return null;
+    const j = await r.json();
+    const txt = ((j.choices && j.choices[0] && j.choices[0].message &&
+                  j.choices[0].message.content) || '').trim();
+    const m = txt.match(/-?\d{1,4}/);
+    if (!m) return null;
+    const n = Number(m[0]);
+    return Number.isFinite(n) ? n : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/* 自动登录：先用本地 OCR（libeq），识别不出/登录失败 → AI 视觉兜底 */
 async function autoLogin() {
   const LIBEQ = require('./libeq.js');
   for (let i = 0; i < 4; i++) {
     try {
       const cap = await fetchLoginCaptcha();
-      const rec = LIBEQ.recognizeEquation(cap.img);
-      if (!rec.answer) continue;
-      const r = await loginSite(cap.key, rec.answer);
+      let ans = null;
+      try {
+        const rec = LIBEQ.recognizeEquation(cap.img);
+        if (rec && rec.answer) ans = rec.answer;
+      } catch (e) { /* OCR 异常走 AI */ }
+      if (ans == null) {
+        ans = await aiAnswerCaptcha(cap.img);
+        if (ans != null) log('info', '本地 OCR 失败，AI 识别验证码 = ' + ans);
+      }
+      if (ans == null) continue;
+      const r = await loginSite(cap.key, ans);
       if (r.ok) return true;
     } catch (e) { /* 重试 */ }
   }
@@ -1381,7 +1452,14 @@ async function saveShare(url, pid) {
         if (zh) filmName = zh[0];
         else filmName = filmName.replace(/^[\s._]+/, '').replace(/\.(19|20)\d{2}.*$/i, '').replace(/\.[a-z0-9]{2,4}$/i, ''); // 英文：去年份及之后
       }
-      const rel = await LYK.tmdbRecentOk(filmName, maxReleaseDays);
+      let rel = await LYK.tmdbRecentOk(filmName, maxReleaseDays);
+      /* 影库未配置（reason=无配置）→ 用 TMDB 官方 API（libtmdb，已配 token+代理）兜底查上映日期 */
+      if (rel && rel.reason === '无配置' && LTMDB.enabled()) {
+        try {
+          const lt = await LTMDB.lookup(filmName);
+          if (lt && lt.date) rel = { ok: true, reason: 'TMDB直连', date: lt.date };
+        } catch (e) {}
+      }
 
       // 【严格】放行依据（不依赖 rel.ok 缓存结论，现场重算/现场判定）：
       //   ① 连载中动漫（reason='更新中动漫' 且 isAnime）→ 放行：ongoing 即"最近仍在更新"，符合动漫规则
@@ -2443,6 +2521,8 @@ function setSiteToken(t) {
     uid = String(p.user_id || p.id || '');
     expNew = Number(p.exp) || 0;
   } catch (e) { return false; }
+  if (!cfg) { try { load(); } catch (e) { return false; } }
+  if (!cfg) return false;
   if (!cfg.siteUid && cfg.siteToken) {
     try {
       const old = JSON.parse(Buffer.from(cfg.siteToken.split('.')[1], 'base64').toString('utf8'));
@@ -2543,5 +2623,8 @@ module.exports = {
   siteExp: siteTokenExp, ensureSiteToken: ensureSiteToken, siteApiGated: siteApiGated,
   fetchLoginCaptcha: fetchLoginCaptcha, loginSite: loginSite,
   parseShareLinks: parseShareLinks, shareWalk: shareWalk, saveShare: saveShare, fmtSize: fmtSize,
-  setNotify: setNotify
+  setNotify: setNotify,
+  autoLogin: autoLogin, aiAnswerCaptcha: aiAnswerCaptcha,
+  processItem: processItem,
+  stockFingerprint: stockFingerprint, stockNorm: stockNorm, filmNorm: filmNorm
 };

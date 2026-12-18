@@ -15,6 +15,24 @@
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
+const { execFile } = require('child_process');
+/* 走本机代理（NAS 直连 api.themoviedb.org 被墙；cfg.proxy 例如 http://127.0.0.1:7897） */
+function curlGetJson(url, headers) {
+  return new Promise(function (resolve, reject) {
+    const args = ['-sS', '--max-time', String(Math.max(1, Math.round(TIMEOUT_MS / 1000)))];
+    if (cfg && cfg.proxy) args.push('--proxy', cfg.proxy);
+    Object.keys(headers || {}).forEach(function (k) { args.push('-H', k + ': ' + headers[k]); });
+    args.push('-w', '\\n%{http_code}', url);
+    execFile('curl', args, { maxBuffer: 4 * 1024 * 1024 }, function (err, stdout) {
+      if (err) return reject(new Error('curl ' + String(err.message || '').slice(0, 100)));
+      const i = stdout.lastIndexOf('\n');
+      const code = stdout.slice(i + 1).trim();
+      const body = stdout.slice(0, i);
+      if (code !== '200') return reject(new Error('HTTP ' + code));
+      try { resolve(JSON.parse(body)); } catch (e) { reject(new Error('JSON 解析失败')); }
+    });
+  });
+}
 
 const DATA_DIR = process.env.SYNC_DIR || path.join(__dirname, 'server-data');
 const CFG_FILE = path.join(DATA_DIR, 'tmdb.json');
@@ -87,6 +105,7 @@ function isSequel(title) {
 
 /* 底层 HTTPS GET（带 Bearer 鉴权 + 超时） */
 function apiGet(p) {
+  if (cfg && cfg.proxy) return curlGetJson(API + p, { 'Authorization': 'Bearer ' + (cfg.readToken || ''), 'accept': 'application/json', 'User-Agent': 'resource-library/1.0' });
   return new Promise(function (resolve, reject) {
     const req = https.get(API + p, {
       headers: {
@@ -110,6 +129,8 @@ function apiGet(p) {
 
 /* 用 v3 api_key 兜底（万一 v4 token 失效） */
 function apiGetV3(p) {
+  const sep0 = p.indexOf('?') >= 0 ? '&' : '?';
+  if (cfg && cfg.proxy) return curlGetJson(API + p + sep0 + 'api_key=' + encodeURIComponent(cfg.apiKey || ''), { 'accept': 'application/json', 'User-Agent': 'resource-library/1.0' });
   return new Promise(function (resolve, reject) {
     const sep = p.indexOf('?') >= 0 ? '&' : '?';
     const full = API + p + sep + 'api_key=' + encodeURIComponent(cfg.apiKey || '');

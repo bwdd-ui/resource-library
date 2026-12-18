@@ -154,7 +154,7 @@ body{
 .sec h3{font-size:14px;line-height:1.8;margin:0 0 8px;display:flex;align-items:center;gap:6px}
 .sec h3 .dot{width:4px;height:14px;border-radius:2px;background:var(--accent)}
 .synopsis{font-size:13px;line-height:1.75;color:#4B4B54}
-.synopsis.clamp{display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+.synopsis.clamp{display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden}
 .more{color:var(--accent);font-size:12px;background:none;border:0;padding:6px 0;cursor:pointer}
 
 .info-grid{display:grid;gap:6px}
