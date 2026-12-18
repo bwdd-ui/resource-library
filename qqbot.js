@@ -586,6 +586,7 @@ async function replyMd(chatId, isGroup, msgId, content) {
     if (parts.length > 1) await new Promise(function (r) { setTimeout(r, 300); });
   }
   if (sent) log('info', 'Markdown 回执已发送（' + sent + ' 片）');
+  return sent;
 }
 
 /* ---------------- 主动汇报（机器人 → 群） ----------------
@@ -836,7 +837,7 @@ async function pushToGroups(content, targetOverride) {
 async function flushNotify() {
   if (flushing || !notifyBuf.length) return;
   const sincePush = Math.round((Date.now() - lastPush) / 1000);
-  if (Date.now() - lastPush < 3 * 60000) {
+  if (Date.now() - lastPush < 30 * 60000) {
     log('debug', '推送节流中（距上次 ' + sincePush + 's，缓冲 ' + notifyBuf.length + ' 条）');
     return;
   }
@@ -1340,6 +1341,12 @@ async function onMessage(type, d) {
   /* 编号键帽 1️⃣~9️⃣，超 10 用 🔟/▪️（模块顶层定义，见 cap/friendlyErr） */
 
   queue = queue.then(async function () {
+    /* 转存回馈优先走被动回复（msg_id，不占每日主动消息额度）；无 msg_id 或失败才走主动汇报 */
+    const feedback = async function (txt) {
+      let sent = 0;
+      if (msgId) { try { sent = await replyMd(chatId, isGroup, msgId, txt) || 0; } catch (e) { sent = 0; } }
+      if (!sent) await mirrorToPushGroup(txt);
+    };
     const okList = [], skipList = [], failList = [];
     let hitThrottle = false;
     const waits = [60, 180, 300, 600];   /* 限流重试间隔 1min→3min→5min→10min */
@@ -1490,7 +1497,7 @@ async function onMessage(type, d) {
       if (failList.length) msg += '\n\n' + failList.join('\n\n');
       if (msg.length > 7000) msg = msg.slice(0, 7000) + '\n…（内容过长已截断）';   /* Markdown 5 片 × 1500 容量 */
       // 转存状态反馈只发到反馈群（原群不回执，按用户要求）
-      await mirrorToPushGroup(msg);
+      await feedback(msg);
     } else if (skipList.length) {
       /* 提示语按实际剔除原因动态生成——不再一律说"想收原盘带要ISO"（TS/年份/存量等场景会误导） */
       let tip = '';
@@ -1513,11 +1520,11 @@ async function onMessage(type, d) {
       if (skipped && !forceIso) msg += '\n\n之前已转存 ' + skipped + ' 个，跳过';
       if (failList.length) msg += '\n\n' + failList.join('\n\n');
       // 转存状态反馈只发到反馈群（原群不回执）
-      await mirrorToPushGroup(msg);
+      await feedback(msg);
     } else if (failList.length && failList.every(function (f) { return /HTTP 40[35]/.test(f); })) {
-      await mirrorToPushGroup('❌ 转存失败：115 限流较久未解除（已自动重试 4 次）。稍后把链接再发一次即可，我会重新处理。');
+      await feedback('❌ 转存失败：115 限流较久未解除（已自动重试 4 次）。稍后把链接再发一次即可，我会重新处理。');
     } else {
-      await mirrorToPushGroup('❌ 转存失败：' + failList.join('\n').slice(0, 200));
+      await feedback('❌ 转存失败：' + failList.join('\n').slice(0, 200));
     }
   });
   await queue;

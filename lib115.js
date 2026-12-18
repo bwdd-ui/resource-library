@@ -437,8 +437,8 @@ async function loginSite(key, code) {
  * 返回 null 表示不可用或失败，不影响主流程。 */
 function aiGatewayCfg() {
   return {
-    url: process.env.AI_GATEWAY_URL || '',
-    key: process.env.AI_GATEWAY_KEY || '',
+    url: process.env.AI_GATEWAY_URL || 'http://127.0.0.1:7863/v1/chat/completions',
+    key: process.env.AI_GATEWAY_KEY || 'zs245827437',
     model: process.env.AI_VISION_MODEL || 'cn:deepseek-v4.1-flash'
   };
 }
@@ -1010,7 +1010,7 @@ async function shareSnap(sc, rc, cid) {
   };
 }
 
-/* 递归列出分享里的全部文件（目录 ≤200、文件 ≤800 防失控） */
+/* 递归列出分享里的全部文件（目录 ≤600、文件 ≤3000 防失控） */
 function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
 async function shareWalk(sc, rc) {
@@ -1020,12 +1020,12 @@ async function shareWalk(sc, rc) {
   while (queue.length) {
     const cur = queue.shift();
     visited++;
-    if (visited > 200) throw new Error('分享目录太多，超出处理上限，请手动转存');
+    if (visited > 600) throw new Error('分享目录太多，超出处理上限，请手动转存');
     if (visited > 1) await sleep(400);   /* 节流：目录间隔 400ms，降低 115 风控触发概率 */
     const r = await shareSnap(sc, rc, cur.cid);
     if (!title && r.title) title = r.title;
     r.files.forEach(function (f) { out.push({ name: cur.path ? cur.path + '/' + f.name : f.name, id: f.id, size: f.size, ctime: f.ctime }); });
-    if (out.length > 800) throw new Error('分享文件太多（超过 800 个），请手动转存');
+    if (out.length > 3000) throw new Error('分享文件太多（超过 3000 个），请手动转存');
     r.dirs.forEach(function (d) { queue.push({ cid: d.id, path: cur.path ? cur.path + '/' + d.name : d.name }); });
   }
   return { title: title, files: out };
@@ -1114,7 +1114,7 @@ function isScraperFriendly(f) {
 /* 国产动画 IP 关键词库：国漫多为中文名、无日文假名、用 SxxExx 而非「第N话」，
  * 旧规则识别不出会被当真人剧按内容年份剔除。这里列常见国漫专名（尽量用独特专名，
  * 避免「三国/西游」这类真人剧也用的通用词导致误判）。命中 → 视为动漫剧集。 */
-const CN_ANIME_IP = /斗罗大陆|绝世唐门|斗破苍穹|完美世界|遮天|凡人修仙传|一人之下|狐妖小红娘|画江湖|秦时明月|天行九歌|熊出没|喜羊羊|猪猪侠|哪吒|大圣归来|大鱼海棠|白蛇缘起|长安三万里|深海|疯狂元素城|灵笼|刺客伍六七|非人哉|罗小黑|十万个冷笑话|尸兄|我叫白小飞|镇魂街|少年歌行|少年白马醉春风|吞噬星空|莽荒纪|雪鹰领主|飞剑问道|武动乾坤|大主宰|元尊|万族之劫|圣墟|光明纪元|超神学院|雄兵连|纳米核心|雏蜂|偃师|少年锦衣卫|猫妖的诱惑|通灵妃|萌妻食神|奶爸的教室|全职高手|魔道祖师|天官赐福|山河令动画|时光代理人|中国奇谭|小妖怪的夏天|三体动画|黑甲|雄狮少年|因子的世界|我们的冬奥|烈阳天道|最强蜗牛|小鲤鱼历险记|虹猫蓝兔|蓝猫淘气|秦时|天宝伏妖录|仙逆|一念永恒|年番|国漫|国产动画|国漫修复|牧神记|沧元图|叶罗丽|精灵梦叶罗丽|巴啦啦小魔仙|开心超人|赛尔号|摩尔庄园|洛克王国/i;
+const CN_ANIME_IP = /斗罗大陆|绝世唐门|斗破苍穹|完美世界|遮天|凡人修仙传|一人之下|狐妖小红娘|画江湖|秦时明月|天行九歌|熊出没|喜羊羊|猪猪侠|哪吒|大圣归来|大鱼海棠|白蛇缘起|长安三万里|深海|疯狂元素城|灵笼|刺客伍六七|非人哉|罗小黑|十万个冷笑话|尸兄|我叫白小飞|镇魂街|少年歌行|少年白马醉春风|吞噬星空|莽荒纪|雪鹰领主|飞剑问道|武动乾坤|大主宰|元尊|万族之劫|圣墟|光明纪元|超神学院|雄兵连|纳米核心|雏蜂|偃师|少年锦衣卫|猫妖的诱惑|通灵妃|萌妻食神|奶爸的教室|全职高手|魔道祖师|天官赐福|山河令动画|时光代理人|中国奇谭|小妖怪的夏天|三体动画|黑甲|雄狮少年|因子的世界|我们的冬奥|烈阳天道|最强蜗牛|小鲤鱼历险记|虹猫蓝兔|蓝猫淘气|秦时|天宝伏妖录|师兄啊师兄|仙逆|一念永恒|年番|国漫|国产动画|国漫修复|牧神记|沧元图|叶罗丽|精灵梦叶罗丽|巴啦啦小魔仙|开心超人|赛尔号|摩尔庄园|洛克王国/i;
 function isAnimeShare(title, files) {
   const text = String(title || '') + ' ' + (files || []).slice(0, 20).map(function (f) { return String(f.name || ''); }).join(' ');
   if (/动漫|動漫|动画|動畫|アニメ|anime|剧场版|劇場版|劇場アニメ/i.test(text)) return true;
